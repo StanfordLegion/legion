@@ -1611,11 +1611,10 @@ namespace Legion {
     //--------------------------------------------------------------------------
     void RegionNode::find_open_complete_partitions(
         ContextID ctx, const FieldMask& mask,
-        std::vector<LogicalPartition>& partitions)
+        std::map<LogicalPartition, IndexPartNode*>& partitions)
     //--------------------------------------------------------------------------
     {
       LogicalState& state = get_logical_state(ctx);
-      std::set<LogicalPartition> unique_partitions;
       for (shrt::list<FieldState>::const_iterator sit =
                state.field_states.begin();
            sit != state.field_states.end(); sit++)
@@ -1629,12 +1628,19 @@ namespace Legion {
           if (it->second * mask)
             continue;
           PartitionNode* child = it->first->as_partition_node();
+          if (partitions.find(child->handle) != partitions.end())
+            continue;
+          // An open logical partition can outlive the validity of its index
+          // partition. Keep successful acquisitions for the caller so that
+          // deletion cannot invalidate a candidate during mapper selection.
+          if (!child->row_source->check_valid_and_increment(CONTEXT_REF))
+            continue;
           if (child->is_complete())
-            unique_partitions.insert(child->handle);
+            partitions.emplace(child->handle, child->row_source);
+          else if (child->row_source->remove_base_valid_ref(CONTEXT_REF))
+            delete child->row_source;
         }
       }
-      partitions.insert(
-          partitions.end(), unique_partitions.begin(), unique_partitions.end());
     }
 
     //--------------------------------------------------------------------------
