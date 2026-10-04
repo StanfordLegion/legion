@@ -544,9 +544,32 @@ namespace Legion {
         mapper->invoke_select_partition_projection(this, input, output);
         // Check the output
         if (output.chosen_partition == LogicalPartition::NO_PART)
+        {
+          release_acquired_partitions();
           return;
-        partition_node =
-            runtime->get_node(output.chosen_partition.get_index_partition());
+        }
+        std::map<LogicalPartition, IndexPartNode*>::const_iterator finder =
+            acquired_partitions.find(output.chosen_partition);
+        if (finder != acquired_partitions.end())
+          partition_node = finder->second;
+        else
+        {
+          // Mappers may choose a complete partition outside the candidate list.
+          // Acquire it as well before using it as this operation's projection.
+          partition_node =
+              runtime->get_node(output.chosen_partition.get_index_partition());
+          if (!partition_node->check_valid_and_increment(CONTEXT_REF))
+          {
+            Error error(LEGION_MAPPER_EXCEPTION);
+            error << "Invalid mapper output from invocation of "
+                  << "'select_partition_projection' on mapper " << *mapper
+                  << ". Mapper selected a logical partition whose index "
+                  << "partition is no longer valid for " << *this << ".";
+            error.raise();
+          }
+          acquired_partitions.emplace(output.chosen_partition, partition_node);
+        }
+        release_acquired_partitions(output.chosen_partition);
         // Make sure that it is complete, and then update our information
         // We also allow the mapper to pick the same projection partition
         // if the partition operation is an image or image-range
@@ -1178,6 +1201,7 @@ namespace Legion {
     //--------------------------------------------------------------------------
     {
       Operation::activate();
+      legion_assert(acquired_partitions.empty());
       is_index_space = false;
       launch_space = nullptr;
       index_domain = Domain::NO_DOMAIN;
@@ -1224,6 +1248,7 @@ namespace Legion {
       }
       if (remove_launch_space_reference(launch_space))
         delete launch_space;
+      release_acquired_partitions();
       Operation::deactivate(false /*free*/);
       if (freeop)
         runtime->free_operation(this);
@@ -1387,7 +1412,7 @@ namespace Legion {
 
     //--------------------------------------------------------------------------
     void DependentPartitionOp::find_open_complete_partitions(
-        std::vector<LogicalPartition>& partitions) const
+        std::vector<LogicalPartition>& partitions)
     //--------------------------------------------------------------------------
     {
       ContextID ctx = parent_ctx->get_logical_tree_context();
@@ -1395,7 +1420,32 @@ namespace Legion {
       RegionNode* region_node = runtime->get_node(requirement.region);
       FieldMask user_mask = region_node->column_source->get_field_mask(
           requirement.privilege_fields);
-      region_node->find_open_complete_partitions(ctx, user_mask, partitions);
+      region_node->find_open_complete_partitions(
+          ctx, user_mask, acquired_partitions);
+      for (const std::pair<const LogicalPartition, IndexPartNode*>& it :
+           acquired_partitions)
+        partitions.emplace_back(it.first);
+    }
+
+    //--------------------------------------------------------------------------
+    void DependentPartitionOp::release_acquired_partitions(
+        LogicalPartition keep)
+    //--------------------------------------------------------------------------
+    {
+      for (std::map<LogicalPartition, IndexPartNode*>::iterator it =
+               acquired_partitions.begin();
+           it != acquired_partitions.end();
+           /*nothing*/)
+      {
+        if (it->first == keep)
+          it++;
+        else
+        {
+          if (it->second->remove_base_valid_ref(CONTEXT_REF))
+            delete it->second;
+          it = acquired_partitions.erase(it);
+        }
+      }
     }
 
     /////////////////////////////////////////////////////////////

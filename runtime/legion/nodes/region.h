@@ -287,7 +287,7 @@ namespace Legion {
     public:
       void find_open_complete_partitions(
           ContextID ctx, const FieldMask& mask,
-          std::vector<LogicalPartition>& partitions);
+          std::map<LogicalPartition, IndexPartNode*>& partitions);
     public:
       const LogicalRegion handle;
       PartitionNode* const parent;

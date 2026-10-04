@@ -303,7 +303,9 @@ namespace Legion {
       void deactivate_dependent_op(void);
       void finalize_partition_profiling(void);
       void find_open_complete_partitions(
-          std::vector<LogicalPartition>& partitions) const;
+          std::vector<LogicalPartition>& partitions);
+      void release_acquired_partitions(
+          LogicalPartition keep = LogicalPartition::NO_PART);
     public:
       void handle_point_complete(ApEvent effects);
       void handle_point_commit(RtEvent point_committed);
@@ -315,6 +317,9 @@ namespace Legion {
       DepPartThunk* thunk;
     protected:
       MapperManager* mapper;
+      // Acquired candidates during mapper selection; afterward only the chosen
+      // projection remains, protected until this operation is deactivated.
+      std::map<LogicalPartition, IndexPartNode*> acquired_partitions;
     protected:
       // For index versions of this operation
       IndexSpaceNode* launch_space;
