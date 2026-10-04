@@ -2059,6 +2059,10 @@ namespace Legion {
       ApEvent result(local_space.create_subspaces_by_field(
           descriptors, colors, subspaces, requests, precondition));
       legion_assert(colors.size() == subspaces.size());
+      // Acquire references for remote replicas before setting any local child,
+      // which can tighten its index space and release the sparsity map.
+      if (results != nullptr)
+        prepare_broadcast_results(partition, subspaces, *results, result);
       if ((spy_logging_level > LIGHT_SPY_LOGGING) &&
           (!result.exists() || (result == precondition)))
         Runtime::rename_event(result);
@@ -2084,8 +2088,6 @@ namespace Legion {
                 source_space))
           delete child;
       }
-      if (results != nullptr)
-        prepare_broadcast_results(partition, subspaces, *results, result);
       return result;
     }
 #endif  // defined(DEFINE_NTNT_TEMPLATES)
@@ -2099,7 +2101,10 @@ namespace Legion {
     //--------------------------------------------------------------------------
     {
       legion_assert(subspaces.size() == results.size());
-      // If we're broadcasting the resuls there should be a collective mapping
+      // Call this before setting local children, which can release their
+      // sparsity map references when tightening. Pending reference additions
+      // are merged into result so all children wait for them before tightening.
+      // If we're broadcasting the results there should be a collective mapping
       legion_assert(partition->collective_mapping != nullptr);
       // Save the results to be broadcast if necessary
       const size_t total_spaces = partition->collective_mapping->size();
@@ -2532,6 +2537,10 @@ namespace Legion {
             requests, op, DEP_PART_BY_PREIMAGE, precondition, closure);
       ApEvent result(local_space.create_subspaces_by_preimage(
           descriptors, targets, subspaces, requests, precondition));
+      // Acquire references for remote replicas before setting any local child,
+      // which can tighten its index space and release the sparsity map.
+      if (results != nullptr)
+        prepare_broadcast_results(partition, subspaces, *results, result);
       if ((spy_logging_level > LIGHT_SPY_LOGGING) &&
           (!result.exists() || (result == precondition)))
         Runtime::rename_event(result);
@@ -2558,8 +2567,6 @@ namespace Legion {
                 source_space))
           delete child;
       }
-      if (results != nullptr)
-        prepare_broadcast_results(partition, subspaces, *results, result);
       return result;
     }
 #endif  // defined(DEFINE_NTNT_TEMPLATES)
@@ -2715,6 +2722,10 @@ namespace Legion {
             requests, op, DEP_PART_BY_PREIMAGE_RANGE, precondition, closure);
       ApEvent result(local_space.create_subspaces_by_preimage(
           descriptors, targets, subspaces, requests, precondition));
+      // Acquire references for remote replicas before setting any local child,
+      // which can tighten its index space and release the sparsity map.
+      if (results != nullptr)
+        prepare_broadcast_results(partition, subspaces, *results, result);
       if ((spy_logging_level > LIGHT_SPY_LOGGING) &&
           (!result.exists() || (result == precondition)))
         Runtime::rename_event(result);
@@ -2741,8 +2752,6 @@ namespace Legion {
                 source_space))
           delete child;
       }
-      if (results != nullptr)
-        prepare_broadcast_results(partition, subspaces, *results, result);
       return result;
     }
 #endif  // defined(DEFINE_NTNT_TEMPLATES)
