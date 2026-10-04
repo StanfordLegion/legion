@@ -138,7 +138,6 @@ namespace Legion {
     InnerContext::~InnerContext(void)
     //--------------------------------------------------------------------------
     {
-      legion_assert(deletion_counts.empty());
       // At this point we can free our region tree context
       runtime->free_region_tree_context(tree_context);
       if (enqueue_task_comp_queue.exists())
@@ -4953,8 +4952,7 @@ namespace Legion {
         std::vector<unsigned>& parent_req_indexes,
         std::vector<FieldID>& global_to_free,
         std::vector<FieldID>& local_to_free,
-        std::vector<unsigned>& local_field_indexes,
-        std::vector<unsigned>& deletion_indexes)
+        std::vector<unsigned>& local_field_indexes)
     //--------------------------------------------------------------------------
     {
       {
@@ -5034,8 +5032,6 @@ namespace Legion {
       if (spy_logging_level > NO_SPY_LOGGING)
       {
         // We need some extra logging for legion spy
-        std::vector<MappingInstance> instances(
-            1, Mapping::PhysicalInstance::get_virtual_instance());
         AutoLock priv_lock(privilege_lock);
         for (std::pair<
                  const LogicalRegion, std::pair<RegionRequirement, unsigned>>&

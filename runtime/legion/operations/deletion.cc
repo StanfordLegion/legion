@@ -190,7 +190,6 @@ namespace Legion {
       global_fields.clear();
       local_field_indexes.clear();
       parent_req_indexes.clear();
-      deletion_req_indexes.clear();
       returnable_privileges.clear();
       deletion_requirements.clear();
       version_infos.clear();
@@ -233,7 +232,7 @@ namespace Legion {
             parent_ctx->analyze_destroy_fields(
                 field_space, free_fields, deletion_requirements,
                 parent_req_indexes, global_fields, local_fields,
-                local_field_indexes, deletion_req_indexes);
+                local_field_indexes);
             break;
           }
         case LOGICAL_REGION_DELETION:
@@ -392,7 +391,6 @@ namespace Legion {
       {
         case INDEX_SPACE_DELETION:
           {
-            legion_assert(deletion_req_indexes.empty());
             runtime->destroy_index_space(
                 index_space, runtime->address_space, preconditions);
             if (!sub_partitions.empty())
@@ -404,7 +402,6 @@ namespace Legion {
           }
         case INDEX_PARTITION_DELETION:
           {
-            legion_assert(deletion_req_indexes.empty());
             runtime->destroy_index_partition(index_part, preconditions);
             if (!sub_partitions.empty())
             {
@@ -415,7 +412,6 @@ namespace Legion {
           }
         case FIELD_SPACE_DELETION:
           {
-            legion_assert(deletion_req_indexes.empty());
             runtime->destroy_field_space(field_space, preconditions);
             break;
           }
@@ -689,7 +685,6 @@ namespace Legion {
         {
           case INDEX_SPACE_DELETION:
             {
-              legion_assert(deletion_req_indexes.empty());
               runtime->destroy_index_space(
                   index_space, runtime->address_space, applied, &mapping);
               if (!sub_partitions.empty())
@@ -701,7 +696,6 @@ namespace Legion {
             }
           case INDEX_PARTITION_DELETION:
             {
-              legion_assert(deletion_req_indexes.empty());
               runtime->destroy_index_partition(index_part, applied, &mapping);
               if (!sub_partitions.empty())
               {
@@ -712,7 +706,6 @@ namespace Legion {
             }
           case FIELD_SPACE_DELETION:
             {
-              legion_assert(deletion_req_indexes.empty());
               runtime->destroy_field_space(field_space, applied, &mapping);
               break;
             }

@@ -72,10 +72,6 @@ namespace Legion {
       {
         return get_task()->get_task_name();
       }
-      inline const std::vector<PhysicalRegion>& get_physical_regions(void) const
-      {
-        return physical_regions;
-      }
       inline SingleTask* get_owner_task(void) const { return owner_task; }
       inline bool is_priority_mutable(void) const { return mutable_priority; }
       inline int get_depth(void) const { return depth; }

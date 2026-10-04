@@ -352,8 +352,7 @@ namespace Legion {
           std::vector<unsigned>& parent_req_indexes,
           std::vector<FieldID>& global_to_free,
           std::vector<FieldID>& local_to_free,
-          std::vector<FieldID>& local_field_indexes,
-          std::vector<unsigned>& deletion_req_indexes);
+          std::vector<unsigned>& local_field_indexes);
       void analyze_destroy_logical_region(
           LogicalRegion handle, std::vector<RegionRequirement>& delete_reqs,
           std::vector<unsigned>& parent_req_indexes,
@@ -1102,10 +1101,6 @@ namespace Legion {
           unsigned /*req index*/,
           std::pair<LogicalRegion, bool /*returnable*/> >
           returnable_privileges;
-      // Number of outstanding deletions using this created requirement
-      // The last one to send the count to zero actually gets to delete
-      // the requirement and the logical region
-      std::map<unsigned, unsigned> deletion_counts;
     protected:
       // Equivalence set trees are used for finding the equivalence sets
       // for a given parent region requirement. Note that each of these
