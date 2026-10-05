@@ -491,8 +491,10 @@ namespace Legion {
       {
         if (node == nullptr)
           node = runtime->get_node(regions[req_index].region.get_index_space());
+        // Translate to the parent's requirement index, matching
+        // compute_equivalence_sets and refine_equivalence_sets above.
         find_parent_context()->find_trace_local_sets(
-            req_index, mask, current_sets, node, mapping);
+            parent_req_indexes[req_index], mask, current_sets, node, mapping);
         return;
       }
       if ((mapping == nullptr) ||

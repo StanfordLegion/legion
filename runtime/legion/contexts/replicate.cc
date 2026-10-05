@@ -118,6 +118,12 @@ namespace Legion {
     //--------------------------------------------------------------------------
     {
       legion_assert(unordered_collective == nullptr);
+      // Every collective, rendezvous, and template a shard ever receives
+      // a message for is registered locally before its task can complete,
+      // so none of these can still be buffered when the context is destroyed.
+      legion_assert(pending_collective_updates.empty());
+      legion_assert(pending_rendezvous_updates.empty());
+      legion_assert(pending_template_updates.empty());
       if (shard_manager->remove_nested_resource_ref(did))
         delete shard_manager;
       if (returned_resource_ready_barrier.exists())
@@ -131,6 +137,9 @@ namespace Legion {
         minimize_repeats_collective->wait_all_reduce();
         delete minimize_repeats_collective;
       }
+      // The launch space nodes are owned by the context's created index
+      // spaces, only the cached entries themselves need freeing here.
+      for (AttachLaunchSpace* space : index_attach_launch_spaces) delete space;
     }
 
     //--------------------------------------------------------------------------
@@ -1322,102 +1331,6 @@ namespace Legion {
               created_nodes, created_trees, applied_events, mapping,
               source_shard);
       }
-    }
-
-    //--------------------------------------------------------------------------
-    bool ReplicateContext::compute_shard_to_shard_mapping(
-        const ShardMapping& src_mapping,
-        std::multimap<ShardID, ShardID>& result) const
-    //--------------------------------------------------------------------------
-    {
-      // Build a mapping between the shards of the source context and
-      // the shards of this context and then decide what to do with
-      // the data from the source shard. Note that this mapping needs
-      // to be constructed deterministically across all the shards so
-      // that they all agree to do the same thing. The resulting mapping
-      // needs to satisfy two properties:
-      // 1. Every shard in the destination context must get at least
-      //    one update from a shard in the source context (surjective)
-      // 2. Every shard in the source context has to got to at least
-      //    one shard in the destination context
-      const ShardMapping& dst_mapping = shard_manager->get_mapping();
-      const CollectiveMapping& dst_spaces =
-          shard_manager->get_collective_mapping();
-      std::vector<ShardID> address_space_shard_offsets(dst_spaces.size(), 0);
-      std::vector<bool> targeted(dst_mapping.size(), false);
-      size_t total_targets = 0;
-      for (ShardID src = 0; src < src_mapping.size(); src++)
-      {
-        AddressSpaceID src_space = src_mapping[src];
-        AddressSpaceID dst_space = dst_spaces.contains(src_space) ?
-                                       src_space :
-                                       dst_spaces.find_nearest(src_space);
-        ShardID dst = address_space_shard_offsets[dst_space];
-        // Find the next shard in our map at the dst space
-        for (unsigned offset = 0; offset < dst_mapping.size(); offset++, dst++)
-        {
-          legion_assert(dst <= dst_mapping.size());
-          if (dst == dst_mapping.size())
-            dst = 0;  // reset back to the first shard on wrap around
-          if (dst_mapping[dst] != dst_space)
-            continue;
-          result.insert(std::make_pair(src, dst));
-          address_space_shard_offsets[dst_space] = dst + 1;
-          if (!targeted[dst])
-          {
-            targeted[dst] = true;
-            total_targets++;
-          }
-          break;
-        }
-        // Should have assigned something for this shard
-        legion_assert(result.lower_bound(src)->first == src);
-      }
-      if (total_targets < dst_mapping.size())
-      {
-        // Not all the destination shards have targets
-        // Find the nearest shards in the source to the destination
-        // and have them send their results to those destinations too
-        // If the source shard is the one we're receiving then
-        // add to the destination shard to the targets
-        const CollectiveMapping src_spaces(
-            src_mapping, runtime->legion_collective_radix);
-        address_space_shard_offsets.resize(src_spaces.size());
-        for (ShardID shard = 0; shard < src_spaces.size(); shard++)
-          address_space_shard_offsets[shard] = 0;
-        for (ShardID dst = 0; dst < targeted.size(); dst++)
-        {
-          if (targeted[dst])
-            continue;
-          AddressSpace dst_space = dst_mapping[dst];
-          AddressSpace src_space = src_spaces.contains(dst_space) ?
-                                       dst_space :
-                                       src_spaces.find_nearest(dst_space);
-          ShardID src = address_space_shard_offsets[src_space];
-          for (unsigned offset = 0; offset < src_mapping.size();
-               offset++, src++)
-          {
-            legion_assert(src <= src_mapping.size());
-            if (src == src_mapping.size())
-              src = 0;  // reset back to the first shard on wrap around
-            if (src_mapping[src] != src_space)
-              continue;
-            result.insert(std::make_pair(src, dst));
-            address_space_shard_offsets[src_space] = src + 1;
-            break;
-          }
-          legion_assert(
-              (src % src_mapping.size()) !=
-              address_space_shard_offsets[src_space]);
-        }
-      }
-      // Do the identity check
-      for (const std::multimap<ShardID, ShardID>::value_type& it : result)
-        if (it.first != it.second)
-          return false;
-      // If we get here we passed the identity check so clear the result
-      result.clear();
-      return true;
     }
 
     //--------------------------------------------------------------------------
@@ -8600,13 +8513,11 @@ namespace Legion {
     {
       size_t num_regions;
       derez.deserialize(num_regions);
-      std::vector<RegionNode*> created_nodes(num_regions);
       for (unsigned idx1 = 0; idx1 < num_regions; idx1++)
       {
         LogicalRegion handle;
         derez.deserialize(handle);
         RegionNode* node = runtime->get_node(handle);
-        created_nodes[idx1] = node;
         size_t num_sets;
         derez.deserialize(num_sets);
         std::vector<RtEvent> ready_events;
@@ -10644,32 +10555,6 @@ namespace Legion {
     UnorderedExchange::~UnorderedExchange(void)
     //--------------------------------------------------------------------------
     { }
-
-    //--------------------------------------------------------------------------
-    template<typename T>
-    void UnorderedExchange::update_future_counts(
-        const int stage, std::map<int, std::map<T, unsigned> >& future_counts,
-        std::map<T, unsigned>& counts)
-    //--------------------------------------------------------------------------
-    {
-      typename std::map<int, std::map<T, unsigned> >::iterator next =
-          future_counts.find(stage - 1);
-      if (next != future_counts.end())
-      {
-        for (typename std::map<T, unsigned>::const_iterator it =
-                 next->second.begin();
-             it != next->second.end(); it++)
-        {
-          typename std::map<T, unsigned>::iterator finder =
-              counts.find(it->first);
-          if (finder == counts.end())
-            counts.insert(*it);
-          else
-            finder->second += it->second;
-        }
-        future_counts.erase(next);
-      }
-    }
 
     //--------------------------------------------------------------------------
     template<typename T>

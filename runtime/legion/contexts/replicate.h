@@ -425,19 +425,6 @@ namespace Legion {
           std::set<RtEvent>& preconditions, RtBarrier& ready_barrier,
           RtBarrier& mapped_barrier, RtBarrier& execution_barrier);
     public:
-      void perform_replicated_region_deletions(
-          std::vector<LogicalRegion>& regions,
-          std::set<RtEvent>& preconditions);
-      void perform_replicated_field_deletions(
-          std::vector<std::pair<FieldSpace, FieldID> >& fields,
-          std::set<RtEvent>& preconditions);
-      void perform_replicated_field_space_deletions(
-          std::vector<FieldSpace>& spaces, std::set<RtEvent>& preconditions);
-      void perform_replicated_index_space_deletions(
-          std::vector<IndexSpace>& spaces, std::set<RtEvent>& preconditions);
-      void perform_replicated_index_partition_deletions(
-          std::vector<IndexPartition>& parts, std::set<RtEvent>& preconditions);
-    public:
 #ifdef LEGION_USE_LIBDL
       virtual void perform_global_registration_callbacks(
           Realm::DSOReferenceImplementation* dso, const void* buffer,
@@ -503,9 +490,6 @@ namespace Legion {
           const std::vector<EqKDTree*>& created_trees,
           std::set<RtEvent>& applied_events, const ShardMapping* mapping,
           ShardID source_shard) override;
-      bool compute_shard_to_shard_mapping(
-          const ShardMapping& src_mapping,
-          std::multimap<ShardID, ShardID>& src_to_dst_mapping) const;
       void handle_created_region_contexts(
           Deserializer& derez, std::set<RtEvent>& applied_events);
     public:
@@ -1264,14 +1248,6 @@ namespace Legion {
           pending_template_updates;
       size_t next_physical_template_index;
     protected:
-      // Different from pending_top_views as this applies to our requests
-      std::map<PhysicalManager*, RtUserEvent> pending_request_views;
-      std::map<RegionTreeID, RtUserEvent> pending_tree_requests;
-    protected:
-      std::map<std::pair<unsigned, unsigned>, RtBarrier> ready_clone_barriers;
-      std::map<std::pair<unsigned, unsigned>, RtUserEvent>
-          pending_clone_barriers;
-    protected:
       // Pending output offsets for tasks that haven't been registered
       // Should be at most one entry for each point task on each dimension
       std::map<
@@ -1440,10 +1416,6 @@ namespace Legion {
       void start_unordered_exchange(const std::vector<Operation*>& operations);
       void find_ready_operations(std::vector<Operation*>& ready_operations);
     protected:
-      template<typename T>
-      void update_future_counts(
-          const int stage, std::map<int, std::map<T, unsigned> >& future_counts,
-          std::map<T, unsigned>& counts);
       template<typename T>
       void pack_counts(Serializer& rez, const std::map<T, unsigned>& counts);
       template<typename T>
