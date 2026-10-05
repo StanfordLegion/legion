@@ -2073,8 +2073,10 @@ namespace Legion {
             else
               ready = scatter->perform_collective_wait(false /*block*/);
           }
-          legion_assert(ready.exists());
-          parent_ctx->add_to_trigger_execution_queue(this, ready);
+          if (ready.exists() && !ready.has_triggered())
+            parent_ctx->add_to_trigger_execution_queue(this, ready);
+          else
+            trigger_execution();
         }
         else  // If we have valid points then we do the base call
         {
