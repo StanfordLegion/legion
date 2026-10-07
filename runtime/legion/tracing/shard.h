@@ -194,10 +194,6 @@ namespace Legion {
       ReplicateContext* const repl_ctx;
       const ShardID local_shard;
       const size_t total_shards;
-      // Make this last since it registers the template with the
-      // context which can trigger calls into the template so
-      // everything must valid at this point
-      const size_t template_index;
     protected:
       std::map<ApEvent, RtEvent> pending_event_requests;
       // Barriers we don't managed and need to receive refreshes for
@@ -246,6 +242,11 @@ namespace Legion {
       std::map<ApEvent, ApBarrier> pending_refresh_barriers;
       std::map<TraceLocalID, std::vector<std::pair<Color, RtBarrier> > >
           pending_concurrent_barriers;
+    public:
+      // Make this last since it registers the template with the
+      // context which can trigger calls into the template so
+      // everything must valid at this point
+      const size_t template_index;
     };
 
   }  // namespace Internal

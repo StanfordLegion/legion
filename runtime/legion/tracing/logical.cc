@@ -51,6 +51,8 @@ namespace Legion {
     {
       if (physical_trace != nullptr)
         delete physical_trace;
+      if (static_translator != nullptr)
+        delete static_translator;
       if ((begin_provenance != nullptr) && begin_provenance->remove_reference())
         delete begin_provenance;
       if ((end_provenance != nullptr) && end_provenance->remove_reference())

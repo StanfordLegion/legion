@@ -57,17 +57,10 @@ namespace Legion {
           bool antialiased = false);
       void invalidate(
           LogicalView* view, IndexSpaceExpression* expr, const FieldMask& mask,
-          std::map<IndexSpaceExpression*, unsigned>* expr_refs_to_remove =
-              nullptr,
-          std::map<LogicalView*, unsigned>* view_refs_to_remove = nullptr,
           bool antialiased = false);
       void invalidate_all_but(
           LogicalView* except, IndexSpaceExpression* expr,
-          const FieldMask& mask,
-          std::map<IndexSpaceExpression*, unsigned>* expr_refs_to_remove =
-              nullptr,
-          std::map<LogicalView*, unsigned>* view_refs_to_remove = nullptr,
-          bool antialiased = false);
+          const FieldMask& mask, bool antialiased = false);
     public:
       bool dominates(
           LogicalView* view, IndexSpaceExpression* expr,

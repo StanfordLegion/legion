@@ -126,6 +126,7 @@ namespace Legion {
             ss << field_id;
         }
       }
+      free(m);
       return ss.str();
     }
 
@@ -310,8 +311,7 @@ namespace Legion {
     //--------------------------------------------------------------------------
     void TraceViewSet::invalidate(
         LogicalView* view, IndexSpaceExpression* expr, const FieldMask& mask,
-        std::map<IndexSpaceExpression*, unsigned>* expr_refs_to_remove,
-        std::map<LogicalView*, unsigned>* view_refs_to_remove, bool antialiased)
+        bool antialiased)
     //--------------------------------------------------------------------------
     {
       ViewExprs::iterator finder = conditions.find(view);
@@ -329,16 +329,12 @@ namespace Legion {
             for (local::FieldMaskMap<InstanceView>::const_iterator it =
                      antialiased_views.begin();
                  it != antialiased_views.end(); it++)
-              invalidate(
-                  it->first, expr, it->second, expr_refs_to_remove,
-                  view_refs_to_remove, true /*antialiased*/);
+              invalidate(it->first, expr, it->second, true /*antialiased*/);
           }
           else if (has_collective_views && view->is_instance_view())
           {
             antialias_individual_view(view->as_individual_view(), mask);
-            invalidate(
-                view, expr, mask, expr_refs_to_remove, view_refs_to_remove,
-                true /*antialiased*/);
+            invalidate(view, expr, mask, true /*antialiased*/);
           }
         }
         return;
@@ -358,28 +354,10 @@ namespace Legion {
                    finder->second.begin();
                it != finder->second.end(); it++)
           {
-            if (expr_refs_to_remove != nullptr)
-            {
-              std::map<IndexSpaceExpression*, unsigned>::iterator finder =
-                  expr_refs_to_remove->find(it->first);
-              if (finder == expr_refs_to_remove->end())
-                (*expr_refs_to_remove)[it->first] = 1;
-              else
-                finder->second += 1;
-            }
-            else if (it->first->remove_nested_expression_reference(owner_did))
+            if (it->first->remove_nested_expression_reference(owner_did))
               delete it->first;
           }
-          if (view_refs_to_remove != nullptr)
-          {
-            std::map<LogicalView*, unsigned>::iterator finder =
-                view_refs_to_remove->find(view);
-            if (finder == view_refs_to_remove->end())
-              (*view_refs_to_remove)[view] = 1;
-            else
-              finder->second += 1;
-          }
-          else if (view->remove_nested_gc_ref(owner_did))
+          if (view->remove_nested_gc_ref(owner_did))
             delete view;
           conditions.erase(finder);
         }
@@ -398,31 +376,12 @@ namespace Legion {
           for (IndexSpaceExpression* const & expr_to_delete : to_delete)
           {
             finder->second.erase(expr_to_delete);
-            if (expr_refs_to_remove != nullptr)
-            {
-              std::map<IndexSpaceExpression*, unsigned>::iterator finder =
-                  expr_refs_to_remove->find(expr_to_delete);
-              if (finder == expr_refs_to_remove->end())
-                (*expr_refs_to_remove)[expr_to_delete] = 1;
-              else
-                finder->second += 1;
-            }
-            else if (expr_to_delete->remove_nested_expression_reference(
-                         owner_did))
+            if (expr_to_delete->remove_nested_expression_reference(owner_did))
               delete expr_to_delete;
           }
           if (finder->second.empty())
           {
-            if (view_refs_to_remove != nullptr)
-            {
-              std::map<LogicalView*, unsigned>::iterator finder =
-                  view_refs_to_remove->find(view);
-              if (finder == view_refs_to_remove->end())
-                (*view_refs_to_remove)[view] = 1;
-              else
-                finder->second += 1;
-            }
-            else if (view->remove_nested_gc_ref(owner_did))
+            if (view->remove_nested_gc_ref(owner_did))
               delete view;
             conditions.erase(finder);
           }
@@ -476,31 +435,12 @@ namespace Legion {
           if (to_add.find(expr_to_delete) != to_add.end())
             continue;
           finder->second.erase(expr_to_delete);
-          if (expr_refs_to_remove != nullptr)
-          {
-            std::map<IndexSpaceExpression*, unsigned>::iterator finder =
-                expr_refs_to_remove->find(expr_to_delete);
-            if (finder == expr_refs_to_remove->end())
-              (*expr_refs_to_remove)[expr_to_delete] = 1;
-            else
-              finder->second += 1;
-          }
-          else if (expr_to_delete->remove_nested_expression_reference(
-                       owner_did))
+          if (expr_to_delete->remove_nested_expression_reference(owner_did))
             delete expr_to_delete;
         }
         if (finder->second.empty())
         {
-          if (view_refs_to_remove != nullptr)
-          {
-            std::map<LogicalView*, unsigned>::iterator finder =
-                view_refs_to_remove->find(view);
-            if (finder == view_refs_to_remove->end())
-              (*view_refs_to_remove)[view] = 1;
-            else
-              finder->second += 1;
-          }
-          else if (view->remove_nested_gc_ref(owner_did))
+          if (view->remove_nested_gc_ref(owner_did))
             delete view;
           conditions.erase(finder);
         }
@@ -512,8 +452,7 @@ namespace Legion {
     //--------------------------------------------------------------------------
     void TraceViewSet::invalidate_all_but(
         LogicalView* except, IndexSpaceExpression* expr, const FieldMask& mask,
-        std::map<IndexSpaceExpression*, unsigned>* expr_refs_to_remove,
-        std::map<LogicalView*, unsigned>* view_refs_to_remove, bool antialiased)
+        bool antialiased)
     //--------------------------------------------------------------------------
     {
       if (!antialiased && (except != nullptr))
@@ -528,8 +467,7 @@ namespace Legion {
                    antialiased_views.begin();
                it != antialiased_views.end(); it++)
             invalidate_all_but(
-                it->first, expr, it->second, expr_refs_to_remove,
-                view_refs_to_remove, true /*antialiased*/);
+                it->first, expr, it->second, true /*antialiased*/);
           return;
         }
         else if (has_collective_views && except->is_instance_view())
@@ -545,9 +483,7 @@ namespace Legion {
         to_invalidate.emplace_back(view_expr.first);
       }
       for (LogicalView* const & view_to_invalidate : to_invalidate)
-        invalidate(
-            view_to_invalidate, expr, mask, expr_refs_to_remove,
-            view_refs_to_remove, true /*antialiased*/);
+        invalidate(view_to_invalidate, expr, mask, true /*antialiased*/);
     }
 
     //--------------------------------------------------------------------------

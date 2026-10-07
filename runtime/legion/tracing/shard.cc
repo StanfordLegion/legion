@@ -36,9 +36,9 @@ namespace Legion {
             trace, fence_event),
         repl_ctx(ctx), local_shard(repl_ctx->owner_shard->shard_id),
         total_shards(repl_ctx->shard_manager->total_shards),
-        template_index(repl_ctx->register_trace_template(this)),
         refreshed_barriers(0), next_deferral_precondition(0),
-        recurrent_replays(0), updated_frontiers(0)
+        recurrent_replays(0), updated_frontiers(0),
+        template_index(repl_ctx->register_trace_template(this))
     //--------------------------------------------------------------------------
     {
       repl_ctx->add_base_resource_ref(TRACE_REF);
