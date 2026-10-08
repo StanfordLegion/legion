@@ -1196,3 +1196,187 @@ process_remote_{global,valid}_acquire; runtime.{h,cc} --
 PendingAcquireRequest parking, registration replay, the
 pending_collectables-empty shutdown tripwire. No new messages, no new
 events, no requester-side loops.
+
+F22 (2026-10-05, CI job 16929472988, circuit 2-rank debug, assert
+gc.cc:1730): STALE VALID STAMP FROM THE PENDING WINDOW. Triage scenario
+by another LLM (distributed_collectable_assertion_scenario.md)
+confirmed and machine-checked. The stamp mechanism (designed in this
+model, transcribed in 3bce0cf658) deviates from the verified design in
+two places: (1) record_valid_stamp mints a V stamp from
+PENDING_GLOBAL -- a state whose ready vote is already out, possibly
+consumed -- while the model's Pack guard only fires from Valid/Global;
+(2) apply_valid_stamp does not distinguish birth from existing replica
+and promotes an existing GLOBAL replica back to VALID, resurrecting the
+committed level. Fidelity constant PendingStampPack (TRUE = code as
+shipped). TLC found a SHARPER trace than the triage doc: the packer
+need not hold a reference across its vote -- it can ACQUIRE one through
+the global fast path after voting (check_global_and_increment is open
+at PENDING_GLOBAL) and then pack, so any acquire-then-forward in the
+vote-to-success window suffices (the try_add_live_reference +
+pack_expression pattern). Verdicts (final mode, RegRespOwnership
+FALSE): BisectF22 -> StrictLevelOrder VIOLATED (11 states, V-stamped
+ref coexists with a G round); BisectF22Resurrect -> DiedStaysDead
+VIOLATED (12 states, Valid node with vdied); BisectF22Assert ->
+ReqLevelMatch VIOLATED (15 states; new invariant mirroring the 1730
+assert, certified to HOLD on the verified design via DowngradeDegen).
+Toggle-off regressions all pass (degen, ProbeFinalAcqSmoke,
+FidelityLive). Consequences of the bug: post-commit valid acquires
+succeed after notify_invalid ran; duplicate notify_invalid on the
+second commit; release builds proceed into mixed-level voting. The
+1730 assert is correct and stays. Fix direction (per 2026-10-05
+discussion): code moves to the model, not vice versa -- stamps only
+under a live claim (gate the pack through the pending window);
+receiver-side neutralization is unsound for births (no local staleness
+information at a fresh node). Pending-window pack was harmless
+pre-stamp; it became load-bearing when record_valid_stamp keyed off
+the same state.
+
+F22 FIX (2026-10-05, staged on master, uncommitted): ACQUIRE-OR-
+CATCH-UP ESCROW RESOLUTION. Design evolution during stage 2: the plain
+wait-for-resolution gate has an unbounded-latency hole (a voter whose
+round FAILS stays PENDING_GLOBAL until some future round commits -- no
+rollback notification exists), so the fix probes instead of waiting:
+- New virtual resolve_valid_stamp_escrow(AutoLock&), called by
+  pack_global_ref between the registration gate and the stamp mint.
+  Base: assert (no valid level, no window). ValidDistributedCollectable:
+  while PENDING_GLOBAL { check_valid_and_increment(RUNTIME_REF); grant
+  -> drop the probe ref immediately (mint soundness comes from lock
+  continuity between the loop exit and the stamp decision, which
+  excludes votes), re-check (a racing round may re-pend us -> re-probe);
+  deny + still pending -> perform_downgrade (deny = commit proof under
+  the Sept AcquireContract) -> pack unstamped from GLOBAL. }
+- Receiver tripwire: new performed_valid_downgrade flag set at the
+  valid-level perform_downgrade; apply_valid_stamp asserts it is clear
+  (an existing replica cannot otherwise be distinguished from a birth,
+  which the GLOBAL->VALID promotion legitimately serves).
+Occupancy audit (stage 2): deadlock-free because the probe resolves via
+the unordered default channel (grant response) or a raw Realm event
+trigger (deny -- no message to the requester at all); gc_lock released
+across the probe (same pattern as the registration gate in the same
+function); Realm event waits suspend the task. acquire_global_remote's
+grant-side stamp mint (gc.cc:413) audited safe: the granter is the
+downgrade owner, never PENDING at the level it owns (ownership adoption
+rolls pending back), and owner mints are decision-time-counted.
+Model verification (stage 3): DenyCatchUp constant adds the one new
+transition (nondeterministic deny->catch-up at PGlobal); the fixed code
+otherwise packs only from VALID (under lock continuity) or GLOBAL --
+the verified base transitions. F22FixedDegen (full safety matrix incl
+ReqLevelMatch), F22FixedAcq (AcquireContract+AcqResolved+UpdsDrain),
+F22FixedLive (EventualCollection): ALL PASS. pack_valid_ref is out of
+scope: its release-mode PENDING_GLOBAL path is covered by the caller
+contract (a remote valid holder pins the round), unlike
+pack_global_ref whose callers vouch only for the global level.
+
+F22 VALIDATION (2026-10-05): full debug build + legion_cxx suite PASS
+(rc=0, no failures) with the patch; single-rank debug circuit PASS.
+Multi-rank reproduction of the CI symptom is NOT possible locally (the
+local Realm install has no network module: mpirun -n 2 forms two
+independent single-rank jobs), so the 2-rank UCX debug circuit
+validation rides the CI run of the merge request. Patch STAGED on
+master, HEAD cc782b06d4 (garbage_collection.{h,cc}, +62/-1), commit message in
+commit_msg_F22.txt; NOT committed pending the maintainer's review.
+Harness note: test.py leaves *.cc.d files pointing at its deleted tmp
+install dir (known pitfall, STATUS.md:293) -- cleaned before the suite
+run and again before the circuit build.
+
+CONTRACT RULINGS (maintainer, 2026-10-05), closing two F22-adjacent
+divergence items as intended behavior:
+1. pack_valid_ref from PENDING_GLOBAL (release mode) is a CALLER
+   CONTRACT: the caller guarantees a remote valid holder or another
+   packed valid reference pins every round not-ready, so the post-vote
+   sent_valid_references increment can never post-date a commit. The
+   LEGION_DEBUG acquire fallback is the detector (racy: it only aborts
+   if the round already committed when the probe lands).
+2. pending_collectables entries created by find_or_request /blocking
+   find are a CALLER CONTRACT: callers only request provably-live
+   objects, so every entry is consumed by a registration and parked
+   acquire chases always replay. Detector: the pending_collectables
+   emptiness assert in ~Runtime.
+Channel-ordering obligation made compiler-checked (same date): three
+static_asserts in message.inl pin DISTRIBUTED_DOWNGRADE_UPDATE and both
+acquire request kinds to REFERENCE_VIRTUAL_CHANNEL (an ownership
+transfer must deliver before any chase forwarded because of it; the
+model's single unordered message bag cannot express this, so the
+asserts carry the refinement obligation).
+
+Q-VAL-MINT CLOSED (2026-10-05): AcquireLocal widened to the impl's
+literal fast-path guard (refs at the level > 0 in any non-dead state,
+OR the live state) with the reconciliation argument written at the
+action: a nonzero count below the live state cannot persist because
+every add path promotes a pending state back to live under the same
+lock hold (the covered promotions). Certified no-new-behavior: the
+small matrix re-passes with IDENTICAL state counts (ProbeFinalAcqSmoke
+886,446 distinct, unchanged), so the disjuncts are unreachable in the
+model exactly as the argument predicts; DowngradeDegen, FidelityLive,
+F22FixedAcq also re-pass.
+RegRespOwnership re-certification (same date): all remaining TRUE
+configs flipped to FALSE except BisectF21, which stays TRUE by design
+(its UpdsDrain violation IS the model-only duplicate carrier -- the
+F21 historical record). Local sweep over the 22 configs never run at
+FALSE in progress; the two deep probes (ProbeHybridAcq,
+ProbeRequesterAcq) are certified at smoke scale locally and marked for
+an optional sapling batch, per the no-deep-runs-locally rule.
+
+GUARD AUDIT CLOSURE STATUS (2026-10-05 end of day; full line items in
+AUDIT.md):
+- RecvSucc divergence ALIGNED to the impl rule and re-verified on the
+  core matrix (degen, final-acquire smoke, liveness, F22 fixed-acq);
+  SuccessApplyAssert restored to the spec (present in the September
+  spec, lost in the master copy) as the receiver-side assert mirror.
+- RegRespOwnership FALSE re-certification: COMPLETE for the design of
+  record. Legacy sweep results: all completed feature bisects behave as
+  recorded (F13, FlagVeto, CoveredByHandle, LiveOwnershipVersioning,
+  LiveRegHandshake, LiveRestartForwarding still violate; F19,
+  AcqResolved, DowngradeOld/OldLive unchanged; acquire smokes pass).
+- NEW FINDING (adjudication pending, sapling batch 3): the shallow
+  violating traces of several legacy bisects DO NOT EXIST at the
+  impl-faithful setting. BisectLiveRegistrationGate completed and
+  PASSES outright; BisectF16 / BisectOwnershipVersioning /
+  BisectReceiptChecks / BisectRegistrationGate ballooned past 590M
+  states locally without finding one (two died on local disk, F21-style
+  justification shift suspected, as with the registration-gate case).
+  The features stay in the code regardless; what batch 3 adjudicates is
+  whether each record keeps its violation trace (at depth) or gets an
+  F21-style justification correction.
+- Sapling batch 3 staged (sapling/submit_recert.sh): the four bisect
+  adjudications + DowngradeCoverQ, DowngradeMid, ProbeFuzzer,
+  ProbeSuccessTree4, and the two deep acquire probes, all on the final
+  audited spec.
+- Local disk incidents: three runs died on StatePoolWriter at ~790M
+  states; one sweep run lost its metadir to a careless cleanup
+  (operator error, this session). The no-deep-runs-locally rule now
+  explicitly covers the legacy bisects at impl-faithful settings.
+
+FINAL LOCAL PASS (2026-10-05 ~23:30): ProbeRequesterAcqSmoke and
+ProbeHybridAcqSmoke PASS on the final audited spec;
+BisectLiveRegistrationGate PASS CONFIRMED on the final spec (the
+registration-gate liveness violation does not exist at the
+impl-faithful setting at these budgets -- the justification-shift
+finding stands, full adjudication in batch 3);
+ProbeSuccessTreeSmoke outgrew its September local profile (8-minute
+cap) and moves to batch 3, which is now 11 jobs. Local TLC concluded
+for the day.
+
+BATCH 3 ADJUDICATION (2026-10-07) -- the legacy-bisect question closes:
+- RE-CONFIRMED with fresh impl-faithful traces: F16 (StrictLevelOrder,
+  22 states) and the REGISTRATION GATE (DeadOwnerClean, 28 states).
+  The gate's record is corrected in one respect: its necessity is
+  SAFETY-driven; the September liveness violation
+  (BisectLiveRegistrationGate) rode the retracted regresp-ownership
+  payload and does not exist at the impl-faithful setting.
+- JUSTIFICATION SHIFTS (F21-style record corrections, features KEPT):
+  OwnershipVersioning and ReceiptChecks have NO violating trace in the
+  modeled space at RegRespOwnership FALSE (exhaustive, 2.03B / 2.36B
+  generated). Within the model, versioning's stale-carrier hazard and
+  the receipt-narrowing's mixed-level hazard both required the
+  duplicate ownership carrier. Both features remain in the code as
+  cheap defense in depth (and versioning remains load-bearing for the
+  OwnerUnique argument used in the F21 retraction and the F19
+  park-on-entry soundness -- it is justified by proof structure even
+  where no bounded counterexample demonstrates it).
+- Re-certification tail all clean (see RESULTS batch 3 table); the
+  hybrid and requester deep probes converge to an IDENTICAL reachable
+  space (18,384,694 distinct) at the impl-faithful setting.
+STATUS: every item from the 2026-10-05 audit and divergence list is now
+closed, ruled, or corrected. The archive (spec, verdicts, audit,
+justifications) rests entirely on the impl-faithful model.

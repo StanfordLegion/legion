@@ -240,3 +240,22 @@ The final-deny design is verified at the campaign's full scope:
 exhaustive flat safety with the acquire contract, exhaustive flat and
 tree liveness, exhaustive deep acquire probes, and multi-billion-state
 bounded-clean tree/big-budget safety.
+
+## Sapling batch 3 (impl-faithful re-certification tail + legacy bisect
+## adjudication, final audited spec), jobs 80103-80113, adjudicated
+## 2026-10-07
+| Job | Config | Verdict | Adjudication |
+|---|---|---|---|
+| 80103 | BisectF16 | StrictLevelOrder VIOLATED (22-state trace) | justification RE-CONFIRMED at impl-faithful settings |
+| 80104 | BisectOwnershipVersioning | PASS EXHAUSTIVE, 2.03B gen / 375.8M distinct | JUSTIFICATION SHIFT (F21-style): no violation exists in the modeled space at RegRespOwnership FALSE |
+| 80105 | BisectReceiptChecks | PASS EXHAUSTIVE, 2.36B gen / 444.1M distinct | JUSTIFICATION SHIFT, same class |
+| 80106 | BisectRegistrationGate | DeadOwnerClean VIOLATED (28-state trace) | justification RE-CONFIRMED (safety); with BisectLiveRegistrationGate's PASS, the gate's true justification is SAFETY -- the September liveness trace was the artifact |
+| 80107 | DowngradeMid | bounded-clean at 24h: 19.64B gen / 3.99B distinct | re-certified |
+| 80108 | ProbeFuzzer | PASS EXHAUSTIVE, 1.57B gen / 315.8M distinct | re-certified |
+| 80109 | ProbeSuccessTree4 | bounded-clean at 24h: 15.67B gen / 3.37B distinct | re-certified (matches its September profile) |
+| 80110 | DowngradeCoverQ | PASS EXHAUSTIVE, 1.57B gen / 315.8M distinct | re-certified |
+| 80111 | ProbeSuccessTreeSmoke | bounded-clean at 24h: 9.86B gen / 2.12B distinct | re-certified at bound (no longer smoke-scale at these settings) |
+| 80112 | ProbeHybridAcq | PASS EXHAUSTIVE, 88.6M gen / 18,384,694 distinct | re-certified |
+| 80113 | ProbeRequesterAcq | PASS EXHAUSTIVE, 82.5M gen / 18,384,694 distinct | re-certified; NOTE: identical distinct-state count to hybrid -- at the impl-faithful setting the two acquire designs converge to the same reachable space, confirming their differences lived entirely in the retracted duplicate-carrier behaviors |
+Zero unexpected violations. The impl-faithful archive is now fully
+green where it should be and violating where it should be.
