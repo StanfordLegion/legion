@@ -231,6 +231,14 @@ namespace Legion {
           size_t metasize);
       ApEvent trigger_task_complete(bool local, ApEvent effects_done);
       void trigger_task_commit(bool local, RtEvent precondition);
+      // Sharded reporting and clean-up of leaked resources for replicated
+      // top-level tasks: the owner broadcasts down the collective mapping
+      // and each address space cleans up the leaked resources it owns
+      void broadcast_report_leaks_and_duplicates(
+          std::set<RtEvent>& preconditions);
+      void handle_report_leaks(RtUserEvent to_trigger);
+    protected:
+      void forward_report_leaks_to_children(std::set<RtEvent>& preconditions);
     public:
       void send_collective_message(
           ShardID target, const ShardCollectiveMessage& message);

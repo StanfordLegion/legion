@@ -554,6 +554,10 @@ namespace Legion {
           break;
         case SEND_REPLICATE_TRIGGER_COMMIT:
           break;
+        // Default unordered channel: the handler may block during leak
+        // clean-up so it must not stall an ordered channel
+        case SEND_REPLICATE_REPORT_LEAKS:
+          break;
         // All rendezvous messages need to be ordered
         case SEND_CONTROL_REPLICATE_RENDEZVOUS_MESSAGE:
           return RENDEZVOUS_VIRTUAL_CHANNEL;

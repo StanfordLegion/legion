@@ -8695,6 +8695,28 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
+    bool ReplicateContext::handle_leaked_resource(
+        AddressSpaceID owner_space) const
+    //--------------------------------------------------------------------------
+    {
+      // Leak clean-up is sharded by owner: each space reclaims the leaked
+      // resources its node owns, which is sound because returned resources
+      // are broadcast to all shards (see receive_resources) so every shard
+      // observes identical lists; without this, one node pages in every
+      // leaked resource in an all-to-one communication pattern
+      if (owner_space == runtime->address_space)
+        return true;
+      // Resources owned by a space with no shards cannot be cleaned up
+      // locally by anyone, so deterministically assign each to the nearest
+      // shard space rather than piling them all onto a single node
+      const CollectiveMapping& mapping =
+          shard_manager->get_collective_mapping();
+      if (!mapping.contains(owner_space))
+        return mapping.find_nearest(owner_space) == runtime->address_space;
+      return false;
+    }
+
+    //--------------------------------------------------------------------------
     void ReplicateContext::receive_resources(
         uint64_t return_index, std::map<LogicalRegion, unsigned>& created_regs,
         std::vector<DeletedRegion>& deleted_regs,

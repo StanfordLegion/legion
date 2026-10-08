@@ -300,6 +300,7 @@ namespace Legion {
   __op__(SEND_REPLICATE_POST_MAPPED, ReplicatePostMapped, "Replicate Task Post Mapped Message", false, false, false) \
   __op__(SEND_REPLICATE_TRIGGER_COMPLETE, ReplicateTriggerComplete, "Replicate Task Trigger Complete Message", false, false, false) \
   __op__(SEND_REPLICATE_TRIGGER_COMMIT, ReplicateTriggerCommit, "Replicate Trigger Commit Message", false, false, false) \
+  __op__(SEND_REPLICATE_REPORT_LEAKS, ReplicateReportLeaks, "Replicate Report Leaks Message", false, false, false) \
   __op__(SEND_CONTROL_REPLICATE_RENDEZVOUS_MESSAGE, ReplicateRendezvousMessage, "Replicate Task Rendezvous Message", false, false, false) \
   __op__(SEND_LIBRARY_MAPPER_REQUEST, MapperLibraryRequest, "Mapper ID Library Request", false, false, false) \
   __op__(SEND_LIBRARY_MAPPER_RESPONSE, MapperLibraryResponse, "Mapper ID Library Response", true, false, false) \

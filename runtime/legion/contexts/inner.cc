@@ -4713,6 +4713,9 @@ namespace Legion {
       {
         for (const DeletedRegion& it : deleted_regions)
         {
+          if (!handle_leaked_resource(
+                  RegionTreeNode::get_owner_space(it.region.get_tree_id())))
+            continue;
           Warning warning;
           warning << "Duplicate deletions were performed for region "
                   << it.region << " in task tree rooted by " << get_task_name()
@@ -4732,6 +4735,9 @@ namespace Legion {
       {
         for (const DeletedField& it : deleted_fields)
         {
+          if (!handle_leaked_resource(
+                  FieldSpaceNode::get_owner_space(it.space)))
+            continue;
           Warning warning;
           warning << "Duplicate deletions were performed on field " << it.fid
                   << " of field space " << it.space
@@ -4752,6 +4758,9 @@ namespace Legion {
       {
         for (const DeletedFieldSpace& it : deleted_field_spaces)
         {
+          if (!handle_leaked_resource(
+                  FieldSpaceNode::get_owner_space(it.space)))
+            continue;
           Warning warning;
           warning << "Duplicate deletions were performed on field space "
                   << it.space << " in task tree rooted by " << get_task_name()
@@ -4771,6 +4780,9 @@ namespace Legion {
       {
         for (const DeletedIndexSpace& it : deleted_index_spaces)
         {
+          if (!handle_leaked_resource(
+                  IndexSpaceNode::get_owner_space(it.space)))
+            continue;
           Warning warning;
           warning << "Duplicate deletions were performed on index space "
                   << it.space << " in task tree rooted by " << get_task_name()
@@ -4790,6 +4802,9 @@ namespace Legion {
       {
         for (const DeletedPartition& it : deleted_index_partitions)
         {
+          if (!handle_leaked_resource(
+                  IndexPartNode::get_owner_space(it.partition)))
+            continue;
           Warning warning;
           warning << "Duplicate deletions were performed on index partition "
                   << it.partition << " in task tree rooted by "
@@ -4811,15 +4826,22 @@ namespace Legion {
         for (const std::pair<const LogicalRegion, unsigned>& rit :
              created_regions)
         {
-          if (runtime->report_leaks)
+          // Only report and destroy regions we are responsible for, but
+          // always prune the latent field spaces and created fields below
+          // so all spaces filter their replicated copies consistently
+          if (handle_leaked_resource(
+                  RegionTreeNode::get_owner_space(rit.first.get_tree_id())))
           {
-            Warning warning;
-            warning << "Logical region " << rit.first
-                    << " was leaked out of task tree rooted by task "
-                    << get_task_name();
-            warning.raise();
+            if (runtime->report_leaks)
+            {
+              Warning warning;
+              warning << "Logical region " << rit.first
+                      << " was leaked out of task tree rooted by task "
+                      << get_task_name();
+              warning.raise();
+            }
+            runtime->destroy_logical_region(rit.first, preconditions);
           }
-          runtime->destroy_logical_region(rit.first, preconditions);
           // Remove any latent field spaces and therefore any created fields
           // since they might not be able to be cleaned up after this since
           // this region might be holding the last reference to the field space
@@ -4863,6 +4885,11 @@ namespace Legion {
         std::map<FieldSpace, FieldAllocatorImpl*> leak_allocators;
         for (const std::pair<FieldSpace, FieldID>& it : created_fields)
         {
+          // In the sharded clean-up case the owner space frees these
+          // fields locally without paging in remote field space nodes
+          if (!handle_leaked_resource(
+                  FieldSpaceNode::get_owner_space(it.first)))
+            continue;
           if (runtime->report_leaks)
           {
             Warning warning;
@@ -4896,6 +4923,9 @@ namespace Legion {
         for (const std::pair<const FieldSpace, unsigned>& it :
              created_field_spaces)
         {
+          if (!handle_leaked_resource(
+                  FieldSpaceNode::get_owner_space(it.first)))
+            continue;
           if (runtime->report_leaks)
           {
             Warning warning;
@@ -4913,6 +4943,8 @@ namespace Legion {
         for (const std::pair<const IndexPartition, unsigned>& it :
              created_index_partitions)
         {
+          if (!handle_leaked_resource(IndexPartNode::get_owner_space(it.first)))
+            continue;
           if (runtime->report_leaks)
           {
             Warning warning;
@@ -4930,6 +4962,9 @@ namespace Legion {
         for (const std::pair<const IndexSpace, unsigned>& it :
              created_index_spaces)
         {
+          if (!handle_leaked_resource(
+                  IndexSpaceNode::get_owner_space(it.first)))
+            continue;
           if (runtime->report_leaks)
           {
             Warning warning;
