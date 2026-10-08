@@ -349,6 +349,7 @@ namespace Legion {
       // commit while the (potentially replica-creating) reference is in
       // flight; returns true when the stamp applies
       virtual bool record_valid_stamp(unsigned cnt);
+      virtual void resolve_valid_stamp_escrow(AutoLock& gc);
       // Apply the valid-level stamp of an unpacked reference: count the
       // receipt at the valid level and enforce that replicas are born in
       // the creator's known state
@@ -518,6 +519,7 @@ namespace Legion {
       virtual void record_pending_downgrade(void) override;
       virtual bool has_packed_references(void) const override;
       virtual bool record_valid_stamp(unsigned cnt) override;
+      virtual void resolve_valid_stamp_escrow(AutoLock& gc) override;
       virtual void apply_valid_stamp(unsigned cnt) override;
     public:
       // Notify that this is no longer globally valid
@@ -535,6 +537,10 @@ namespace Legion {
 #endif
     protected:
       uint64_t sent_valid_references, received_valid_references;
+      // Set when this replica applies its VALID-level downgrade; a
+      // valid stamp arriving afterwards is provably stale (the tripwire
+      // for the stamp-escrow invariant enforced at the pack side)
+      bool performed_valid_downgrade;
     };
 
   }  // namespace Internal

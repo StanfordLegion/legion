@@ -982,6 +982,14 @@ namespace Legion {
             (current_state == GLOBAL_REF_STATE) ||
             (current_state == PENDING_GLOBAL_REF_STATE));
       }
+      // A valid-level stamp is only sound while our claim to the valid
+      // level is live; PENDING_GLOBAL means our ready vote is out and
+      // possibly consumed, so a stamp minted now can post-date the
+      // round's commit and resurrect the committed level at the
+      // receiver. Resolve the window first; the lock is then held from
+      // the resolution through the stamp decision below, so no vote can
+      // intervene between them.
+      resolve_valid_stamp_escrow(gc);
       // Under stamp-counting every counted pack is an event at the stamped
       // level, so the clock bump applies unconditionally: a global reference
       // packed from a valid-level node carries a valid-level count and can
@@ -1122,6 +1130,15 @@ namespace Legion {
       // Base distributed collectables have no valid level so their
       // packed references are never stamped with it
       return false;
+    }
+
+    //--------------------------------------------------------------------------
+    void DistributedCollectable::resolve_valid_stamp_escrow(AutoLock& gc)
+    //--------------------------------------------------------------------------
+    {
+      // Base distributed collectables have no valid level and thus no
+      // pending window to resolve before packing
+      legion_assert(current_state != PENDING_GLOBAL_REF_STATE);
     }
 
     //--------------------------------------------------------------------------
@@ -2048,7 +2065,7 @@ namespace Legion {
             id, do_registration, map,
             start_in_valid_state ? VALID_REF_STATE : GLOBAL_REF_STATE),
         valid_references(0), sent_valid_references(0),
-        received_valid_references(0)
+        received_valid_references(0), performed_valid_downgrade(false)
     //--------------------------------------------------------------------------
     { }
 
@@ -2599,6 +2616,7 @@ namespace Legion {
         send_downgrade_notifications(VALID_REF_STATE);
         // Downgrade the state first so that we don't duplicate the callback
         current_state = GLOBAL_REF_STATE;
+        performed_valid_downgrade = true;
         // Add a gc reference here prevent downgrades from the global ref
         // state until we are done performing the callback
 #ifdef LEGION_DEBUG_GC
@@ -2750,6 +2768,39 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
+    void ValidDistributedCollectable::resolve_valid_stamp_escrow(AutoLock& gc)
+    //--------------------------------------------------------------------------
+    {
+      // A VALID stamp is a claim on the valid level, and PENDING_GLOBAL
+      // means our own claim is in escrow: the ready vote is out and
+      // possibly already consumed. Probe the level through the acquire
+      // protocol, whose answer is authoritative and bounded by one
+      // ownership chase. A grant proves the level live and promotes us
+      // back to VALID; the probe reference itself is dropped right away
+      // because the caller mints under the continuously-held lock, which
+      // excludes any vote from intervening. A deny proves the valid
+      // level committed, so we apply our own pending downgrade -- the
+      // same catch-up a lower-level round's request performs -- and the
+      // pack proceeds unstamped from the global level.
+      while (current_state == PENDING_GLOBAL_REF_STATE)
+      {
+        gc.release();
+        const bool granted = check_valid_and_increment(RUNTIME_REF);
+        // The probe reference can never be the last reference: the
+        // caller is in the middle of packing a global reference it
+        // already vouches for
+        if (granted && remove_base_valid_ref(RUNTIME_REF))
+          std::abort();
+        gc.reacquire();
+        // Pending again after a grant means a new round raced the
+        // probe: probe again. Still pending after a deny is the commit
+        // proof; any other state change already resolved the window.
+        if (!granted && (current_state == PENDING_GLOBAL_REF_STATE))
+          perform_downgrade(gc);
+      }
+    }
+
+    //--------------------------------------------------------------------------
     void ValidDistributedCollectable::apply_valid_stamp(unsigned cnt)
     //--------------------------------------------------------------------------
     {
@@ -2763,6 +2814,10 @@ namespace Legion {
       // flight, so nothing can have moved us below the valid level.
       legion_assert(current_state != PENDING_LOCAL_REF_STATE);
       legion_assert(current_state != LOCAL_REF_STATE);
+      // A stamp arriving after this replica applied its valid-level
+      // downgrade is stale and would resurrect the committed level; the
+      // escrow resolution at the pack side makes that unreachable
+      legion_assert(!performed_valid_downgrade);
       if (current_state == GLOBAL_REF_STATE)
         current_state = VALID_REF_STATE;
     }

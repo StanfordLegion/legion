@@ -64,6 +64,27 @@ CONSTANTS
   FlagVeto,            \* unpack mid-round parks a flag; every ready vote refuses
   CatchUp,             \* PENDING_GLOBAL applies its downgrade on a G-round
                        \* request (commit proof); old mode: any valid state
+  DenyCatchUp,         \* F22 FIX (2026-10-05): a deny is a commit proof under
+                       \* AcquireContract (verified exhaustively 2026-09-01),
+                       \* so the fixed pack path applies its own pending
+                       \* VALID-level downgrade upon a valid-level deny and
+                       \* then packs unstamped from GLOBAL -- the same
+                       \* catch-up RecvReq performs on a lower-level round's
+                       \* commit proof. Modeled as a nondeterministic choice
+                       \* on deny receipt (only the pack path catches up in
+                       \* the impl; other acquire callers just return false)
+  PendingStampPack,    \* FIDELITY BISECTION (2026-10-05, CI job 16929472988,
+                       \* finding F22): TRUE = what the code actually does --
+                       \* pack_global_ref accepts PENDING_GLOBAL and
+                       \* record_valid_stamp mints a VALID stamp from it
+                       \* (a stamp from a replica whose ready vote is already
+                       \* out, possibly consumed), and apply_valid_stamp
+                       \* promotes an EXISTING GLOBAL replica back to VALID on
+                       \* receipt (resurrecting a committed level). FALSE =
+                       \* the verified design: stamps are minted only under a
+                       \* live, unconsumed claim to the level (Pack fires only
+                       \* from Valid/Global), and existing replicas never
+                       \* change state on a stamp
   RegRespOwnership,    \* FIDELITY BISECTION (2026-09-01): TRUE = the model as
                        \* verified so far, where the registration response
                        \* carries (owner, version) and the registrant adopts.
@@ -142,6 +163,8 @@ ASSUME /\ OwnerSpace \in Nodes
        /\ AcquireMode \in {"deny", "park", "requester", "hybrid", "final"}
        /\ StaleUpdateProbe \in BOOLEAN
        /\ RegRespOwnership \in BOOLEAN
+       /\ PendingStampPack \in BOOLEAN
+       /\ DenyCatchUp \in BOOLEAN
        /\ MaxRounds \in Nat /\ MaxSpawns \in Nat
 
 Max(a, b) == IF a >= b THEN a ELSE b
@@ -327,7 +350,11 @@ Pack(n, m, l) ==
   /\ n # m
   /\ budget.packs < MaxPacks
   /\ IF l = "V" THEN node[n].st = "Valid"
-     ELSE node[n].st \in {"Valid", "Global"}
+     ELSE node[n].st \in ({"Valid", "Global"} \cup
+            \* F22 fidelity: the impl packs global refs from the pending
+            \* window too, and StampOf then mints a V stamp from a state
+            \* whose claim to the valid level is already in escrow
+            (IF PendingStampPack THEN {"PGlobal"} ELSE {}))
   /\ node[n].refs[l] > 0
   /\ node[n].reg
   /\ LET c2 == IF node[n].bump THEN node[n].clk + 1 ELSE node[n].clk IN
@@ -356,11 +383,25 @@ Pack(n, m, l) ==
 
 \* local mint: global refs mint at any global-or-above live state (matches
 \* acquire_global's GLOBAL/VALID/PENDING_GLOBAL cases); valid refs mint at
-\* VALID (fidelity question Q-VAL-MINT: confirm acquire_valid's local path)
+\* VALID. Q-VAL-MINT CLOSED (2026-10-05): the impl's fast path also adds
+\* when refs are already nonzero in ANY state (acquire_valid's
+\* valid_references > 0 branch, acquire_global's gc_references > 0
+\* branch). That is covered here because a nonzero count below the live
+\* state cannot persist: references only arrive through add_*_reference
+\* paths, every one of which promotes a pending state back to live under
+\* the same lock hold (the covered promotions), so refs > 0 implies the
+\* live state in every state the protocol can be observed in. The
+\* refs-gated disjuncts below make the impl's literal guard explicit;
+\* they add no reachable behavior, certified by re-running the small
+\* matrix with them in place.
 AcquireLocal(n, l) ==
   /\ budget.acqs < MaxAcqs
-  /\ IF l = "G" THEN node[n].st \in {"Valid", "PGlobal", "Global"}
-     ELSE node[n].st = "Valid"
+  /\ IF l = "G" THEN \/ node[n].st \in {"Valid", "PGlobal", "Global"}
+                     \/ /\ node[n].refs["G"] > 0
+                        /\ node[n].st \notin {"Absent", "Local"}
+     ELSE \/ node[n].st = "Valid"
+          \/ /\ node[n].refs["V"] > 0
+             /\ node[n].st \notin {"Absent", "Local"}
   /\ node' = [node EXCEPT ![n].refs[l] = @ + 1]
   /\ budget' = [budget EXCEPT !.acqs = @ + 1]
   /\ UNCHANGED <<instSet, msgs>>
@@ -464,7 +505,16 @@ RecvRef(m) ==
        /\ UNCHANGED <<instSet, budget>>
   ELSE LET wasPend == node[d].st = PendOf(l)
            quiet   == node[d].refs[l] = 0
-           newSt   == IF wasPend THEN LiveOf(l) ELSE node[d].st
+           \* F22 fidelity: the impl's apply_valid_stamp does not
+           \* distinguish a birth from an existing replica, so a V-stamped
+           \* payload promotes an existing GLOBAL replica back to VALID --
+           \* resurrecting a committed valid level if the stamp is stale
+           newSt   == IF wasPend THEN LiveOf(l)
+                      ELSE IF /\ PendingStampPack
+                              /\ m.olv = "V"
+                              /\ node[d].st = "Global"
+                           THEN "Valid"
+                           ELSE node[d].st
            c2      == Max(node[d].clk, m.clk)
            notify  == node[d].own # d /\ (wasPend \/ quiet)
                       /\ ~node[d].rnd.act
@@ -810,9 +860,17 @@ RecvResp(m) ==
 RecvSucc(m) ==
   LET d == m.dst
       l == m.lvl
-      apply == IF ReceiptChecks
-               THEN node[d].voted = m.rid /\ node[d].st = PendOf(l)
-               ELSE node[d].st \in {LiveOf(l), PendOf(l)}
+      \* IMPL-FAITHFUL (guard audit 2026-10-05): the impl's success
+      \* message carries no round id and process_downgrade_success
+      \* applies at the live or pending state unconditionally -- sound
+      \* because successes are only sent on commits and a level commits
+      \* at most once, so a success is a true monotone fact wherever it
+      \* lands (and the F17 covered promotion REQUIRES application at
+      \* the live state). The old ReceiptChecks success-side narrowing
+      \* (voted = rid at the pending state) modeled a receipt rule the
+      \* impl never implemented; ReceiptChecks now gates only the
+      \* request-side catch-up narrowing, which the impl does implement
+      apply == node[d].st \in {LiveOf(l), PendOf(l)}
       fwd == IF apply
              THEN {SuccMsg(k, d, l, m.rid) :
                      k \in ((IF d \in TreeNodes
@@ -986,7 +1044,15 @@ RecvAcq(m) ==
 RecvDeny(m) ==
   IF AcquireMode \notin {"requester", "hybrid"}
   THEN /\ msgs' = msgs \ {m}
-       /\ UNCHANGED <<node, instSet, budget>>
+       /\ \/ UNCHANGED node
+          \/ /\ DenyCatchUp
+             /\ m.lvl = "V"
+             /\ node[m.dst].st = "PGlobal"
+             \* F22 fix: apply the commit proof the deny carries
+             /\ node' = [node EXCEPT ![m.dst].st = "Global",
+                                     ![m.dst].vdied = TRUE,
+                                     ![m.dst].voted = 0]
+       /\ UNCHANGED <<instSet, budget>>
   ELSE LET r == m.dst
            l == m.lvl
            locsat == IF l = "V" THEN node[r].st = "Valid"
@@ -1144,9 +1210,29 @@ HandlesCovered ==
 NoRequestAtBusyNode ==
   \A m \in msgs : (m.t = "req") => ~node[m.dst].rnd.act
 
+(* Mirror of the gc.cc:1730 assert (CI crash 2026-10-05, finding F22):  *)
+(* a VALID-level round request is only ever in flight to a replica at   *)
+(* the valid level; a target below it means a round is counting across  *)
+(* mixed levels. Absent is tolerated (the impl's weak find drops the    *)
+(* request at a deleted replica without asserting).                     *)
+ReqLevelMatch ==
+  \A m \in msgs :
+    (m.t = "req" /\ m.lvl = "V") =>
+      node[m.dst].st \in {"Valid", "PGlobal", "Absent"}
+
 RootRetainsOwnership ==
   \A n \in Nodes :
     (node[n].rnd.act /\ node[n].rnd.ow = n) => (node[n].own = n)
+
+(* Mirror of process_downgrade_success's else-branch assert (restored   *)
+(* 2026-10-05 -- present in the September spec, lost in the copy that    *)
+(* landed on master): a success for level l only ever finds its target   *)
+(* at that level, already below it, or deleted -- never above it.        *)
+SuccessApplyAssert ==
+  \A m \in msgs :
+    (m.t = "succ") =>
+      \/ node[m.dst].st \in {LiveOf(m.lvl), PendOf(m.lvl), "Absent"}
+      \/ BelowLevel(node[m.dst].st, m.lvl)
 
 (* F19 acquire contract (ruling 2026-08-31): an acquire may fail only if *)
 (* the object actually committed its downgrade at the requested level.   *)

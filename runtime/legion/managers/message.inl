@@ -689,6 +689,25 @@ namespace Legion {
       return DEFAULT_VIRTUAL_CHANNEL;
     }
 
+    // An ownership transfer must be delivered before any acquire chase
+    // that was forwarded because of it, so these three kinds must share
+    // the ordered reference channel
+    static_assert(
+        MessageManager::find_message_vc(DISTRIBUTED_DOWNGRADE_UPDATE) ==
+            REFERENCE_VIRTUAL_CHANNEL,
+        "Downgrade ownership transfers must ride the ordered reference "
+        "channel ahead of the acquire chases they legitimize");
+    static_assert(
+        MessageManager::find_message_vc(DISTRIBUTED_GLOBAL_ACQUIRE_REQUEST) ==
+            REFERENCE_VIRTUAL_CHANNEL,
+        "Global acquire chases must ride the ordered reference channel "
+        "behind the ownership transfers that legitimize their forwards");
+    static_assert(
+        MessageManager::find_message_vc(DISTRIBUTED_VALID_ACQUIRE_REQUEST) ==
+            REFERENCE_VIRTUAL_CHANNEL,
+        "Valid acquire chases must ride the ordered reference channel "
+        "behind the ownership transfers that legitimize their forwards");
+
 #define MAKE_ACTIVE_MESSAGES(                                       \
     kind, type, name, response, escape_ctx, escape_op)              \
   class type : public ActiveMessage<type> {                         \
