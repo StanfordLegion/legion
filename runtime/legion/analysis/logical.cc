@@ -254,7 +254,7 @@ namespace Legion {
     LogicalState::LogicalState(RegionTreeNode* node, ContextID c)
       : owner(node), total_timeout_check_iterations(MIN_TIMEOUT_CHECK_SIZE),
         remaining_timeout_check_iterations(total_timeout_check_iterations),
-        timeout_exchange(nullptr)
+        timeout_check_ready_streak(0), timeout_exchange(nullptr)
     //--------------------------------------------------------------------------
     { }
 
@@ -341,6 +341,7 @@ namespace Legion {
       }
       total_timeout_check_iterations = MIN_TIMEOUT_CHECK_SIZE;
       remaining_timeout_check_iterations = total_timeout_check_iterations;
+      timeout_check_ready_streak = 0;
       if (timeout_exchange != nullptr)
       {
         timeout_exchange->perform_collective_wait();
@@ -1098,10 +1099,24 @@ namespace Legion {
           continue;
         timeout_users.emplace_back(it.first);
       }
-      // Now we do the exchange and record whether we need to double
-      // the timeout check iterations
+      // Adapt the check interval to the exchange latency: back off while
+      // exchanges are late, but recover after several in-time exchanges so
+      // a transient stall does not permanently slow the pruning of users.
+      // Note match_timeouts returns the same result on all the shards so
+      // the interval and streak always remain consistent across the shards.
       if (analysis.context->match_timeouts(timeout_users, timeout_exchange))
-        total_timeout_check_iterations *= 2;
+      {
+        if (total_timeout_check_iterations < MAX_TIMEOUT_CHECK_SIZE)
+          total_timeout_check_iterations *= 2;
+        timeout_check_ready_streak = 0;
+      }
+      else if (
+          (total_timeout_check_iterations > MIN_TIMEOUT_CHECK_SIZE) &&
+          (++timeout_check_ready_streak >= TIMEOUT_CHECK_HYSTERESIS))
+      {
+        total_timeout_check_iterations /= 2;
+        timeout_check_ready_streak = 0;
+      }
       remaining_timeout_check_iterations = total_timeout_check_iterations;
       bool tighten_current = false;
       bool tighten_previous = false;
