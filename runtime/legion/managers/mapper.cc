@@ -73,9 +73,12 @@ namespace Legion {
           err << "Detected mismatched profiling range calls, missing "
               << profiling_ranges->size()
               << " stop calls at the end of mapper call "
-              << get_mapper_call_name() << " by mapper " << get_mapper_name()
-              << " for " << operation->get_logging_name() << " (UID "
-              << operation->get_unique_op_id() << ")";
+              << get_mapper_call_name() << " by mapper " << get_mapper_name();
+          if (operation != nullptr)
+            err << " for " << operation->get_logging_name() << " (UID "
+                << operation->get_unique_op_id() << ")";
+          else
+            err << " for a mapper call with no associated operation";
           err.raise();
         }
         delete profiling_ranges;
@@ -184,8 +187,12 @@ namespace Legion {
         Error err(LEGION_MAPPER_EXCEPTION);
         err << "Missing provenance string for mapper profiling range "
             << "in mapper call " << get_mapper_call_name() << " by mapper "
-            << get_mapper_name() << " for " << operation->get_logging_name()
-            << " (UID " << operation->get_unique_op_id() << ")";
+            << get_mapper_name();
+        if (operation != nullptr)
+          err << " for " << operation->get_logging_name() << " (UID "
+              << operation->get_unique_op_id() << ")";
+        else
+          err << " for a mapper call with no associated operation";
         err.raise();
       }
       if (implicit_profiler != nullptr)
@@ -198,10 +205,13 @@ namespace Legion {
           err << "Detected mismatched profiling range calls, received a stop "
                  "call "
               << "without a corresponding start call in mapper call "
-              << get_mapper_call_name() << " by mapper " << get_mapper_name()
-              << " for " << operation->get_logging_name() << " (UID "
-              << operation->get_unique_op_id() << ") at "
-              << provenance->human.length() << provenance->human.data();
+              << get_mapper_call_name() << " by mapper " << get_mapper_name();
+          if (operation != nullptr)
+            err << " for " << operation->get_logging_name() << " (UID "
+                << operation->get_unique_op_id() << ")";
+          else
+            err << " for a mapper call with no associated operation";
+          err << " at " << provenance->human;
           err.raise();
         }
         const long long stop = Realm::Clock::current_time_in_nanoseconds();

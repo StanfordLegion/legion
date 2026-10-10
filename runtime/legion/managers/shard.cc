@@ -38,12 +38,6 @@ namespace Legion {
     { }
 
     //--------------------------------------------------------------------------
-    ShardMapping::ShardMapping(const std::vector<AddressSpaceID>& spaces)
-      : Collectable(), address_spaces(spaces)
-    //--------------------------------------------------------------------------
-    { }
-
-    //--------------------------------------------------------------------------
     ShardMapping::~ShardMapping(void)
     //--------------------------------------------------------------------------
     { }
@@ -104,9 +98,10 @@ namespace Legion {
       : CollectiveViewCreator<CollectiveHelperOp>(
             LEGION_DISTRIBUTED_HELP_ENCODE(id, SHARD_MANAGER_DC), true,
             mapping),
-        shard_points(shards), sorted_points(sorted), shard_lookup(lookup),
-        shard_domain(dom), total_shards(shard_points.size()),
-        original_task(original), local_constituents(local),
+        shard_points(std::move(shards)), sorted_points(std::move(sorted)),
+        shard_lookup(std::move(lookup)), shard_domain(dom),
+        total_shards(shard_points.size()), original_task(original),
+        local_constituents(local),
         remote_constituents(
             (mapping == nullptr) ?
                 0 :
@@ -562,8 +557,7 @@ namespace Legion {
     //--------------------------------------------------------------------------
     EquivalenceSet* ShardManager::deduplicate_equivalence_set_creation(
         RegionNode* region_node, size_t op_ctx_index,
-        unsigned refinement_number, InnerContext* context, bool first_shard,
-        const std::vector<ShardID>* creating_shards)
+        unsigned refinement_number, InnerContext* context, bool first_shard)
     //--------------------------------------------------------------------------
     {
       RtEvent wait_on;
@@ -573,33 +567,9 @@ namespace Legion {
       {
         // We're going to make this equivalence set no matter what so
         // go ahead and do that now and then send out the updates
-        size_t local_users;
-        CollectiveMapping* eq_mapping;
-        if (creating_shards != nullptr)
-        {
-          // Count how many total address spaces are going to need this
-          local_users = 0;
-          const ShardMapping& local_mapping = get_mapping();
-          std::vector<AddressSpaceID> spaces;
-          for (const ShardID& shard : *creating_shards)
-          {
-            AddressSpaceID space = local_mapping[shard];
-            if (space == runtime->address_space)
-              local_users++;
-            if (std::binary_search(spaces.begin(), spaces.end(), space))
-              continue;
-            spaces.emplace_back(space);
-            std::sort(spaces.begin(), spaces.end());
-          }
-          eq_mapping =
-              new CollectiveMapping(spaces, runtime->legion_collective_radix);
-        }
-        else
-        {
-          legion_assert(collective_mapping != nullptr);
-          eq_mapping = collective_mapping;
-          local_users = local_shards.size();
-        }
+        legion_assert(collective_mapping != nullptr);
+        CollectiveMapping* eq_mapping = collective_mapping;
+        size_t local_users = local_shards.size();
         // Make the distributed ID and broadcast it out to all the participants
         const AddressSpaceID owner_space = runtime->address_space;
         const DistributedID eq_did = runtime->get_available_distributed_id();
@@ -613,10 +583,7 @@ namespace Legion {
             rez.serialize(refinement_number);
             rez.serialize(region_node->handle);
             rez.serialize(eq_did);
-            if (creating_shards != nullptr)
-              eq_mapping->pack(rez);
-            else
-              rez.serialize<size_t>(0);  // use this to indicate all shards
+            rez.serialize<size_t>(0);  // use this to indicate all shards
           }
           std::vector<AddressSpaceID> children;
           eq_mapping->get_children(owner_space, owner_space, children);
@@ -667,16 +634,7 @@ namespace Legion {
           new_eq.ready_event = Runtime::create_rt_user_event();
           wait_on = new_eq.ready_event;
           // Count how many local arrivals we will have
-          if (creating_shards != nullptr)
-          {
-            new_eq.remaining = 0;
-            const ShardMapping& local_mapping = get_mapping();
-            for (const ShardID& shard : *creating_shards)
-              if (local_mapping[shard] == runtime->address_space)
-                new_eq.remaining++;
-          }
-          else
-            new_eq.remaining = local_shards.size();
+          new_eq.remaining = local_shards.size();
         }
         else
         {
@@ -692,17 +650,7 @@ namespace Legion {
           // Count the number of expected arrivals if they haven't
           // already been counted
           if (finder->second.remaining == 0)
-          {
-            if (creating_shards != nullptr)
-            {
-              const ShardMapping& local_mapping = get_mapping();
-              for (const ShardID& shard : *creating_shards)
-                if (local_mapping[shard] == runtime->address_space)
-                  finder->second.remaining++;
-            }
-            else
-              finder->second.remaining = local_shards.size();
-          }
+            finder->second.remaining = local_shards.size();
           // If we have a did from a remote notification we can use that now
           // to create the equivalence set
           if (finder->second.did > 0)

@@ -32,7 +32,6 @@ namespace Legion {
     public:
       ShardMapping(void);
       ShardMapping(const ShardMapping& rhs) = delete;
-      ShardMapping(const std::vector<AddressSpaceID>& spaces);
       ~ShardMapping(void);
     public:
       ShardMapping& operator=(const ShardMapping& rhs) = delete;
@@ -173,12 +172,9 @@ namespace Legion {
       EquivalenceSet* get_initial_equivalence_set(
           unsigned idx, LogicalRegion region, InnerContext* context,
           bool first_shard);
-      // If the creating shards are nullptr we'll assume that they are all
-      // participating in the creation of the index space
       EquivalenceSet* deduplicate_equivalence_set_creation(
           RegionNode* node, size_t op_ctx_index, unsigned refinement_number,
-          InnerContext* context, bool first_shard,
-          const std::vector<ShardID>* creating_shards = nullptr);
+          InnerContext* context, bool first_shard);
       void* deduplicate_fill_view_allocation(size_t key, bool* first = nullptr);
       FillView* deduplicate_fill_view_creation(
           void* ptr, DistributedID fresh_did, UniqueID op_uid,

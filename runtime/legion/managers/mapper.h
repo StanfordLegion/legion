@@ -34,11 +34,6 @@ namespace Legion {
     class MapperManager : public InstanceDeletionSubscriber,
                           public Collectable {
     public:
-      struct AcquireStatus {
-      public:
-        std::set<PhysicalManager*> instances;
-        std::vector<bool> results;
-      };
       struct DeferMessageArgs : public LgTaskArgs<DeferMessageArgs> {
       public:
         static constexpr LgTaskID TASK_ID = LG_DEFER_MAPPER_MESSAGE_TASK_ID;

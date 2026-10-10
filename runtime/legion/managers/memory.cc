@@ -1802,7 +1802,7 @@ namespace Legion {
           it->first->force_deletion();
       current_instances.clear();
 #ifdef LEGION_MALLOC_INSTANCES
-      for (const std::pair<const RtEvent, PhysicalInstance> > &it :
+      for (const std::pair<const RtEvent, PhysicalInstance>& it :
            pending_collectables)
         free_legion_instance(it.first, it.second);
       pending_collectables.clear();
@@ -3540,8 +3540,13 @@ namespace Legion {
           for (const LogicalRegion& region : regions)
           {
             // If the region tree IDs don't match that is bad
+            // The caller must only pass regions from a single tree
+            legion_assert(tree_id == region.get_tree_id());
             if (tree_id != region.get_tree_id())
+            {
+              release_candidate_references(candidates);
               return false;
+            }
             RegionNode* node = runtime->get_node(region);
             region_exprs.insert(node->row_source);
           }
@@ -3671,8 +3676,13 @@ namespace Legion {
           for (const LogicalRegion& region : regions)
           {
             // If the region tree IDs don't match that is bad
+            // The caller must only pass regions from a single tree
+            legion_assert(tree_id == region.get_tree_id());
             if (tree_id != region.get_tree_id())
+            {
+              release_candidate_references(candidates);
               return;
+            }
             RegionNode* node = runtime->get_node(region);
             region_exprs.insert(node->row_source);
           }
@@ -3781,8 +3791,13 @@ namespace Legion {
         for (const LogicalRegion& region : regions)
         {
           // If the region tree IDs don't match that is bad
+          // The caller must only pass regions from a single tree
+          legion_assert(tree_id == region.get_tree_id());
           if (tree_id != region.get_tree_id())
+          {
+            release_candidate_references(candidates);
             return false;
+          }
           RegionNode* node = runtime->get_node(region);
           region_exprs.insert(node->row_source);
         }
@@ -5230,7 +5245,8 @@ namespace Legion {
           instance = PhysicalInstance::NO_INST;
         }
 #else
-        use_event = allocate_legion_instance(layout, requests, instance);
+        use_event =
+            allocate_legion_instance(layout, requests, instance, unique_event);
         if (instance.exists())
         {
           // Only record this if we succeeded in the allocation
@@ -5883,7 +5899,7 @@ namespace Legion {
     {
 #ifdef LEGION_MALLOC_INSTANCES
       const RtEvent ready = manager->allocate_legion_instance(
-          layout, *requests, *instance, unique_event, false /*needs defer*/);
+          *layout, *requests, *instance, unique_event, false /*needs defer*/);
       delete layout;
       if (ready.exists() && !ready.has_triggered())
         ready.wait();
