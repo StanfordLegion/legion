@@ -984,8 +984,10 @@ namespace Legion {
         std::map<DomainPoint, FutureImpl*>& others)
     //--------------------------------------------------------------------------
     {
-      // We know this call only comes from the application so we don't
-      // need to worry about thread safety
+      // This call comes from the application as well as from the
+      // runtime's all-reduce and partition-by-future-map operations, each
+      // of which calls it from a single thread, so we don't need to worry
+      // about thread safety
       if (!collective_performed)
       {
         ReplicateContext* repl_ctx =

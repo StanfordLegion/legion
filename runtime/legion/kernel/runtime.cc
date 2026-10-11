@@ -606,6 +606,10 @@ namespace Legion {
       }
       delete external;
       delete mapper_runtime;
+      // perform_rank_exchange already completed and blocked on done_event
+      // during startup, so there is no outstanding collective to drain here
+      if (mpi_rank_table != nullptr)
+        delete mpi_rank_table;
       // Avoid duplicate deletions on these for separate runtime
       // instances by just leaking them for now
       for (std::pair<const ProjectionID, ProjectionFunction*>& proj_pair :

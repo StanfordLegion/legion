@@ -56,7 +56,6 @@ namespace Legion {
     private:
       FutureMap future_map;
       std::map<DomainPoint, Future> arguments;
-      std::set<RtEvent> point_set_deletion_preconditions;
       IndexSpaceNode* point_set;
       unsigned dimensionality;
       unsigned dependent_futures;  // number of futures with producer ops
