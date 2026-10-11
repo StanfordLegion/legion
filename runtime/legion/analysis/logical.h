@@ -202,8 +202,13 @@ namespace Legion {
       // context (can often be a non-trivial latency for control
       // replicated parent task contexts)
       static constexpr unsigned MIN_TIMEOUT_CHECK_SIZE = LEGION_MAX_FIELDS;
+      // Cap on the check interval, and how many consecutive in-time
+      // exchanges we require before halving the interval back down
+      static constexpr unsigned MAX_TIMEOUT_CHECK_SIZE = 1 << 20;
+      static constexpr unsigned TIMEOUT_CHECK_HYSTERESIS = 4;
       unsigned total_timeout_check_iterations;
       unsigned remaining_timeout_check_iterations;
+      unsigned timeout_check_ready_streak;
       TimeoutMatchExchange* timeout_exchange;
     public:
       // Refinement trackers manage the state of refinements for different
