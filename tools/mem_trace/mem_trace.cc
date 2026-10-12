@@ -18,10 +18,13 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/utsname.h>
-#include <sys/time.h>
+#include <time.h>
+#include <stdarg.h>
 // This is a modifed version of the code originally from:
 //
 // http://stackoverflow.com/a/10008252/379568
@@ -34,41 +37,35 @@
 //
 // This LD_PRELOAD library instruments malloc, calloc, realloc, memalign,
 // valloc, posix_memalign, and free by outputting all calls to a logfile
-// that can then be parsed by mem_trace.py.
+// that can then be parsed by mem_trace_csv.
 //
-// Unfortunately, it's not quite as straightforward as it sounds, as fprintf
-// and dlsym both use heap-based memory allocation. During initialization, we
-// use a dummy implementation of malloc that uses a small buffer. Once dlsym
-// loading is done, then we switch to our real implementation, which, unless
-// a recursive mutex is already held, first outputs the call arguments, makes
-// the call, and then outputs the return value. If the recursive mutex is
-// already held, then the call was due to some call made while outputting
-// arguments, so we just forward the call along to the real call.
+// Backtraces are written as fixed-size binary BacktraceRecord structs to a
+// separate .raw file. A /proc/self/maps snapshot is written at startup so
+// that addr2line can be applied offline.
 //
 
 // Build with:
-// g++ -shared -fPIC -o mem_trace.so mem_trace.cc faults.cc -lpthread -ldl -rdynamic -fpermissive -g
+// g++ -shared -fPIC -o mem_trace.so mem_trace.cc -lpthread -ldl -rdynamic -O3
 
 // Use this to determine how many alloc/free calls you want to
 // skip before logging is started
 #define SKIP_COUNT 0
 
-// Set this to be the path to the filename string you want to 
-// use to name the logging file, it must contain a "%d" which 
-// will be filled in the the ID of the process that generated
-// the logfile.
+// Output file paths — %s = nodename, %d = pid
 #ifdef CSV
 #define LOGFILE_FORMAT "./mem_trace_%s_%d.csv"
 #else
 #define LOGFILE_FORMAT "./mem_trace_%s_%d.bin"
 #endif
-#define BACKTRACE_FILE_FORMAT "./backtrace_%s_%d.txt"
+#define BACKTRACE_FILE_FORMAT "./backtrace_%s_%d.raw"
+#define MAPS_FILE_FORMAT      "./maps_%s_%d.txt"
 
-#include "faults.h"
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <execinfo.h>
-#include <fstream>
-#include <map>
+#include <unordered_set>
 #include "mem_trace.h"
+#include "backtrace_record.h"
 
 static void* (*real_malloc)(size_t size);
 static void* (*real_calloc)(size_t nmemb, size_t size);
@@ -78,6 +75,15 @@ static void* (*real_valloc)(size_t size);
 static int   (*real_posix_memalign)(void** memptr, size_t alignment,
                           size_t size);
 static void  (*real_free)(void *ptr);
+static void* (*real_aligned_alloc)(size_t alignment, size_t size);
+static void* (*real_reallocarray)(void *ptr, size_t nmemb, size_t size);
+static void* (*real_pvalloc)(size_t size);
+#ifdef TRACE_MMAP
+static void* (*real_mmap)(void*, size_t, int, int, int, off_t) = NULL;
+static int   (*real_munmap)(void*, size_t) = NULL;
+static void* (*real_mremap)(void*, size_t, size_t, int, ...) = NULL;
+static void* (*temp_mremap)(void*, size_t, size_t, int, ...);
+#endif
 static void* (*temp_malloc)(size_t size);
 static void* (*temp_calloc)(size_t nmemb, size_t size);
 static void* (*temp_realloc)(void *ptr, size_t size);
@@ -86,6 +92,9 @@ static void* (*temp_valloc)(size_t size);
 static int   (*temp_posix_memalign)(void** memptr, size_t alignment,
                                      size_t size);
 static void  (*temp_free)(void *ptr);
+static void* (*temp_aligned_alloc)(size_t alignment, size_t size);
+static void* (*temp_reallocarray)(void *ptr, size_t nmemb, size_t size);
+static void* (*temp_pvalloc)(size_t size);
 
 pthread_mutex_t init_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t internal_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -102,15 +111,16 @@ size_t alloc_count = 0;
 size_t print_count = 0;
 size_t free_count = 0;
 FILE *outfile = NULL;
-std::ofstream *fs = NULL;
-typedef std::map<uintptr_t, Backtrace*> Backtraces;
-Backtraces *backtraces;
-struct timeval start, end;
+static int bt_fd = -1;
+static std::unordered_set<uintptr_t> *seen_hashes = NULL;
+static struct timespec start_time;
 
-static double elapsed_time()
+static float elapsed_time()
 {
-  gettimeofday(&end, 0);
-  return end.tv_sec - start.tv_sec + (end.tv_usec - start.tv_usec)*1e-6;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (float)(now.tv_sec  - start_time.tv_sec)
+         + (float)(now.tv_nsec - start_time.tv_nsec) * 1e-9f;
 }
 
 void* dummy_malloc(size_t size) {
@@ -134,36 +144,57 @@ void dummy_free(void *ptr) {
 
 static pthread_mutex_t b_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static uintptr_t record_backtrace(char* nme, size_t size, void* rv)
+static uintptr_t record_backtrace(size_t size)
 {
-  if(!initialized)
-    return 0;
+    if (!initialized) return 0;
 
-  pthread_mutex_lock(&b_lock);
-  Backtrace *bt = new Backtrace;
-  bt->capture_backtrace(2);
-  uintptr_t hash = bt->hash();
+    void *raw[BT_MAX_FRAMES + 2];
+    int count = backtrace(raw, BT_MAX_FRAMES + 2);
+    int skip = 2;
+    if (count <= skip) return 0;
+    void **pcs = raw + skip;
+    int depth = count - skip;
 
-  if(backtraces->find(hash) == backtraces->end())
-  {
-    (*fs) << nme << "(" << size << ") = " << rv << " hash: " << hash << std::endl;
-    bt->lookup_symbols();
-    (*fs) << (*bt) << std::endl;
-    backtraces->insert(std::pair<uintptr_t, Backtrace*>(hash, bt));
-  }
-  else
-  {
-    delete bt;
-  }
-  pthread_mutex_unlock(&b_lock);
-  return hash;
+    uintptr_t hash = 0;
+    for (int i = 0; i < depth; i++)
+        hash = (hash * 0x10021u) ^ (uintptr_t)pcs[i];
+
+    pthread_mutex_lock(&b_lock);
+    if (seen_hashes->find(hash) == seen_hashes->end()) {
+        BacktraceRecord rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.hash  = hash;
+        rec.depth = (uint32_t)depth;
+        memcpy(rec.pcs, pcs, (size_t)depth * sizeof(uintptr_t));
+        write(bt_fd, &rec, sizeof(rec));
+        seen_hashes->insert(hash);
+    }
+    pthread_mutex_unlock(&b_lock);
+    return hash;
 }
 
+static void dump_maps(void)
+{
+    struct utsname uts;
+    uname(&uts);
+    char path[1024];
+    snprintf(path, sizeof(path), MAPS_FILE_FORMAT, uts.nodename, getpid());
+    int src = open("/proc/self/maps", O_RDONLY);
+    int dst = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (src >= 0 && dst >= 0) {
+        char buf[4096];
+        ssize_t n;
+        while ((n = read(src, buf, sizeof(buf))) > 0)
+            write(dst, buf, (size_t)n);
+    }
+    if (src >= 0) close(src);
+    if (dst >= 0) close(dst);
+}
 
 int start_call() {
     pthread_mutex_lock(&init_mutex);
     if (!initializing) {
-      gettimeofday(&start, 0);
+      clock_gettime(CLOCK_MONOTONIC, &start_time);
       initializing = 1;
       pthread_mutexattr_init(&internal_mutex_attr);
       pthread_mutexattr_settype(&internal_mutex_attr,
@@ -179,13 +210,21 @@ int start_call() {
       real_valloc         = NULL;
       real_posix_memalign = NULL;
 
-      temp_malloc         = dlsym(RTLD_NEXT, "malloc");
-      temp_calloc         = dlsym(RTLD_NEXT, "calloc");
-      temp_realloc        = dlsym(RTLD_NEXT, "realloc");
-      temp_free           = dlsym(RTLD_NEXT, "free");
-      temp_memalign       = dlsym(RTLD_NEXT, "memalign");
-      temp_valloc         = dlsym(RTLD_NEXT, "valloc");
-      temp_posix_memalign = dlsym(RTLD_NEXT, "posix_memalign");
+      temp_malloc         = (void* (*)(size_t))                    dlsym(RTLD_NEXT, "malloc");
+      temp_calloc         = (void* (*)(size_t, size_t))            dlsym(RTLD_NEXT, "calloc");
+      temp_realloc        = (void* (*)(void*, size_t))             dlsym(RTLD_NEXT, "realloc");
+      temp_free           = (void  (*)(void*))                     dlsym(RTLD_NEXT, "free");
+      temp_memalign       = (void* (*)(size_t, size_t))            dlsym(RTLD_NEXT, "memalign");
+      temp_valloc         = (void* (*)(size_t))                    dlsym(RTLD_NEXT, "valloc");
+      temp_posix_memalign = (int   (*)(void**, size_t, size_t))    dlsym(RTLD_NEXT, "posix_memalign");
+      temp_aligned_alloc  = (void* (*)(size_t, size_t))            dlsym(RTLD_NEXT, "aligned_alloc");
+      temp_reallocarray   = (void* (*)(void*, size_t, size_t))     dlsym(RTLD_NEXT, "reallocarray");
+      temp_pvalloc        = (void* (*)(size_t))                    dlsym(RTLD_NEXT, "pvalloc");
+#ifdef TRACE_MMAP
+      real_mmap           = (void* (*)(void*, size_t, int, int, int, off_t)) dlsym(RTLD_NEXT, "mmap");
+      real_munmap         = (int   (*)(void*, size_t))                       dlsym(RTLD_NEXT, "munmap");
+      temp_mremap         = (void* (*)(void*, size_t, size_t, int, ...))     dlsym(RTLD_NEXT, "mremap");
+#endif
 
       struct utsname buf;
       uname(&buf);
@@ -196,9 +235,15 @@ int start_call() {
       #else
       outfile = fopen(filename, "wb");
       #endif
+      setvbuf(outfile, NULL, _IONBF, 0);
 
       if (!temp_malloc || !temp_calloc || !temp_realloc || !temp_memalign ||
-          !temp_valloc || !temp_posix_memalign || !temp_free)
+          !temp_valloc || !temp_posix_memalign || !temp_free ||
+          !temp_aligned_alloc || !temp_reallocarray || !temp_pvalloc
+#ifdef TRACE_MMAP
+          || !real_mmap || !real_munmap || !temp_mremap
+#endif
+          )
       {
         fprintf(stderr, "Error in `dlsym`: %s\n", dlerror());
         exit(1);
@@ -211,13 +256,18 @@ int start_call() {
       real_memalign       = temp_memalign;
       real_valloc         = temp_valloc;
       real_posix_memalign = temp_posix_memalign;
+      real_aligned_alloc  = temp_aligned_alloc;
+      real_reallocarray   = temp_reallocarray;
+      real_pvalloc        = temp_pvalloc;
+#ifdef TRACE_MMAP
+      real_mremap         = temp_mremap;
+#endif
 
-      pthread_mutex_lock(&b_lock);
-      char backtrace_filename[1024];
-      sprintf(backtrace_filename, BACKTRACE_FILE_FORMAT, buf.nodename, getpid());
-      fs = new std::ofstream(backtrace_filename);
-      backtraces = new Backtraces();
-      pthread_mutex_unlock(&b_lock);
+      char bt_filename[1024];
+      sprintf(bt_filename, BACKTRACE_FILE_FORMAT, buf.nodename, getpid());
+      bt_fd = open(bt_filename, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      seen_hashes = new std::unordered_set<uintptr_t>();
+      dump_maps();
 
       #ifdef CSV
       fprintf(outfile, "time,type,size,pointer,hash\n");
@@ -248,8 +298,7 @@ void* malloc(size_t size) {
     void *ptr = NULL;
     ptr = real_malloc(size);
     if (__sync_fetch_and_add(&alloc_count,1) >= SKIP_COUNT) {
-      char nme[] = "malloc";
-      uintptr_t hash = record_backtrace(nme, size, ptr);
+      uintptr_t hash = record_backtrace(size);
       #ifdef CSV
       fprintf(outfile, "%f,%d,%zu,%p,%zd\n", elapsed_time(), AllocKind::MALLOC_KIND, size, ptr, hash);
       #else
@@ -266,12 +315,11 @@ void* calloc(size_t nmemb, size_t size) {
     void *ptr = NULL;
     ptr = real_calloc(nmemb, size);
     if (__sync_fetch_and_add(&alloc_count,1) >= SKIP_COUNT) {
-      char nme[] = "calloc";
-      uintptr_t hash = record_backtrace(nme, size, ptr);
+      uintptr_t hash = record_backtrace(nmemb * size);
       #ifdef CSV
-      fprintf(outfile, "%f,%d,%zu,%p,%zd\n", elapsed_time(), AllocKind::CALLOC_KIND, size, ptr, hash);
+      fprintf(outfile, "%f,%d,%zu,%p,%zd\n", elapsed_time(), AllocKind::CALLOC_KIND, (nmemb * size), ptr, hash);
       #else
-      Alloc alloc(elapsed_time(), AllocKind::CALLOC_KIND, size, ptr, hash);
+      Alloc alloc(elapsed_time(), AllocKind::CALLOC_KIND, (nmemb * size), ptr, hash);
       fwrite(&alloc, 1, sizeof(alloc), outfile);
       #endif
     }
@@ -283,15 +331,29 @@ void* realloc(void *optr, size_t size) {
     if (start_call()) return real_realloc(optr, size);
     void *ptr = NULL;
     ptr = real_realloc(optr, size);
-    if (__sync_fetch_and_add(&alloc_count,1) >= SKIP_COUNT) {
-      char nme[] = "realloc";
-      uintptr_t hash = record_backtrace(nme, size, ptr);
-      #ifdef CSV
-      fprintf(outfile, "%f,%d,%zu,%p,%zd\n", elapsed_time(), AllocKind::REALLOC_KIND, size, ptr, hash);
-      #else
-      Alloc alloc(elapsed_time(), AllocKind::REALLOC_KIND, size, ptr, hash);
-      fwrite(&alloc, 1, sizeof(alloc), outfile);
-      #endif
+    // Per POSIX/glibc: on failure (ptr == NULL) the original block at optr
+    // is left completely untouched -- it is not freed or moved. Only log
+    // the old-pointer close and new-pointer open events when the call
+    // actually succeeded, otherwise we'd falsely mark a still-live block
+    // as freed.
+    if (ptr != NULL) {
+      if (optr != NULL && __sync_fetch_and_add(&free_count,1) >= SKIP_COUNT) {
+        #ifdef CSV
+        fprintf(outfile, "%f,%d,%zu,%p,%zd\n", elapsed_time(), AllocKind::FREE_KIND, 0, optr, (uintptr_t)0);
+        #else
+        Alloc alloc(elapsed_time(), AllocKind::FREE_KIND, 0, optr, 0);
+        fwrite(&alloc, 1, sizeof(alloc), outfile);
+        #endif
+      }
+      if (__sync_fetch_and_add(&alloc_count,1) >= SKIP_COUNT) {
+        uintptr_t hash = record_backtrace(size);
+        #ifdef CSV
+        fprintf(outfile, "%f,%d,%zu,%p,%zd\n", elapsed_time(), AllocKind::REALLOC_KIND, size, ptr, hash);
+        #else
+        Alloc alloc(elapsed_time(), AllocKind::REALLOC_KIND, size, ptr, hash);
+        fwrite(&alloc, 1, sizeof(alloc), outfile);
+        #endif
+      }
     }
     end_call();
     return ptr;
@@ -303,12 +365,10 @@ void free(void *ptr) {
         return;
     }
     if (__sync_fetch_and_add(&free_count,1) >= SKIP_COUNT) {
-      char nme[] = "free";
-      uintptr_t hash = record_backtrace(nme, 0, ptr);
       #ifdef CSV
-      fprintf(outfile, "%f,%d,%zu,%p,%zd\n", elapsed_time(), AllocKind::FREE_KIND, 0, ptr, hash);
+      fprintf(outfile, "%f,%d,%zu,%p,%zd\n", elapsed_time(), AllocKind::FREE_KIND, 0, ptr, (uintptr_t)0);
       #else
-      Alloc alloc(elapsed_time(), AllocKind::FREE_KIND, 0, ptr, hash);
+      Alloc alloc(elapsed_time(), AllocKind::FREE_KIND, 0, ptr, 0);
       fwrite(&alloc, 1, sizeof(alloc), outfile);
       #endif
     }
@@ -317,14 +377,15 @@ void free(void *ptr) {
     return;
 }
 
+extern "C" void* memalign(size_t blocksize, size_t bytes);
+
 void* memalign(size_t blocksize, size_t bytes) {
     if (start_call()) return real_memalign(blocksize, bytes);
 
     void *ptr = NULL;
     ptr = real_memalign(blocksize, bytes);
     if (__sync_fetch_and_add(&alloc_count,1) >= SKIP_COUNT) {
-      char nme[] = "memalign";
-      uintptr_t hash = record_backtrace(nme, bytes, ptr);
+      uintptr_t hash = record_backtrace(bytes);
       #ifdef CSV
       fprintf(outfile, "%f,%d,%zu,%p,%zd\n", elapsed_time(), AllocKind::MEMALIGN_KIND, bytes, ptr, hash);
       #else
@@ -342,12 +403,11 @@ int posix_memalign(void** memptr, size_t alignment, size_t size) {
     int rv = 0;
     rv = real_posix_memalign(memptr, alignment, size);
     if (__sync_fetch_and_add(&alloc_count,1) >= SKIP_COUNT) {
-      char nme[] = "posix_memalign";
-      uintptr_t hash = record_backtrace(nme, size, *memptr);
+      uintptr_t hash = record_backtrace(size);
       #ifdef CSV
       fprintf(outfile, "%f,%d,%zu,%p,%zd\n", elapsed_time(), AllocKind::POSIXMEMALIGN_KIND, size, *memptr, hash);
       #else
-      Alloc alloc(elapsed_time(), AllocKind::POSIXMEMALIGN_KIND, size, memptr, hash);
+      Alloc alloc(elapsed_time(), AllocKind::POSIXMEMALIGN_KIND, size, *memptr, hash);
       fwrite(&alloc, 1, sizeof(alloc), outfile);
       #endif
     }
@@ -361,8 +421,7 @@ void* valloc(size_t size) {
     void *ptr = NULL;
     ptr = real_valloc(size);
     if (__sync_fetch_and_add(&alloc_count,1) >= SKIP_COUNT) {
-      char nme[] = "valloc";
-      uintptr_t hash = record_backtrace(nme, size, ptr);
+      uintptr_t hash = record_backtrace(size);
       #ifdef CSV
       fprintf(outfile, "%f,%d,%zu,%p,%zd\n", elapsed_time(), AllocKind::VALLOC_KIND, size, ptr, hash);
       #else
@@ -373,3 +432,197 @@ void* valloc(size_t size) {
     end_call();
     return ptr;
 }
+
+extern "C" void* aligned_alloc(size_t alignement, size_t size);
+
+void* aligned_alloc(size_t alignment, size_t size) {
+    if (start_call()) return real_aligned_alloc(alignment, size);
+
+    void *ptr = NULL;
+    ptr = real_aligned_alloc(alignment, size);
+    if (__sync_fetch_and_add(&alloc_count,1) >= SKIP_COUNT) {
+      uintptr_t hash = record_backtrace(size);
+      #ifdef CSV
+      fprintf(outfile, "%f,%d,%zu,%p,%zd\n", elapsed_time(), AllocKind::ALIGNED_ALLOC_KIND, size, ptr, hash);
+      #else
+      Alloc alloc(elapsed_time(), AllocKind::ALIGNED_ALLOC_KIND, size, ptr, hash);
+      fwrite(&alloc, 1, sizeof(alloc), outfile);
+      #endif
+    }
+    end_call();
+    return ptr;
+}
+
+void* reallocarray(void *ptr, size_t nmemb, size_t size) {
+    if (start_call()) return real_reallocarray(ptr, nmemb, size);
+    void *nptr = NULL;
+    nptr = real_reallocarray(ptr, nmemb, size);
+    // Same fix as realloc: on failure the original block is left untouched,
+    // so only log the old-pointer close and new-pointer open events when
+    // the call actually succeeded.
+    if (nptr != NULL) {
+      if (ptr != NULL && __sync_fetch_and_add(&free_count,1) >= SKIP_COUNT) {
+        #ifdef CSV
+        fprintf(outfile, "%f,%d,%zu,%p,%zd\n", elapsed_time(), AllocKind::FREE_KIND, 0, ptr, (uintptr_t)0);
+        #else
+        Alloc alloc(elapsed_time(), AllocKind::FREE_KIND, 0, ptr, 0);
+        fwrite(&alloc, 1, sizeof(alloc), outfile);
+        #endif
+      }
+      if (__sync_fetch_and_add(&alloc_count,1) >= SKIP_COUNT) {
+        uintptr_t hash = record_backtrace(nmemb * size);
+        #ifdef CSV
+        fprintf(outfile, "%f,%d,%zu,%p,%zd\n", elapsed_time(), AllocKind::REALLOCARRAY_KIND, (nmemb * size), nptr, hash);
+        #else
+        Alloc alloc(elapsed_time(), AllocKind::REALLOCARRAY_KIND, (nmemb * size), nptr, hash);
+        fwrite(&alloc, 1, sizeof(alloc), outfile);
+        #endif
+      }
+    }
+    end_call();
+    return nptr;
+}
+
+extern "C" void* pvalloc(size_t size);
+
+void* pvalloc(size_t size) {
+    if (start_call()) return real_pvalloc(size);
+
+    void *ptr = NULL;
+    ptr = real_pvalloc(size);
+    if (__sync_fetch_and_add(&alloc_count,1) >= SKIP_COUNT) {
+      uintptr_t hash = record_backtrace(size);
+      #ifdef CSV
+      fprintf(outfile, "%f,%d,%zu,%p,%zd\n", elapsed_time(), AllocKind::PVALLOC_KIND, size, ptr, hash);
+      #else
+      Alloc alloc(elapsed_time(), AllocKind::PVALLOC_KIND, size, ptr, hash);
+      fwrite(&alloc, 1, sizeof(alloc), outfile);
+      #endif
+    }
+    end_call();
+    return ptr;
+}
+
+#ifdef TRACE_MMAP
+void* mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
+    // Pre-init fallback: real_mmap not yet resolved (happens during dlsym init).
+    // Use the raw syscall to avoid a circular dependency.
+    if (!real_mmap) {
+        void *ret = (void *)syscall(SYS_mmap, addr, length, prot, flags, fd, offset);
+        return (ret == (void *)-1) ? MAP_FAILED : ret;
+    }
+    if (start_call()) return real_mmap(addr, length, prot, flags, fd, offset);
+
+    void *ptr = real_mmap(addr, length, prot, flags, fd, offset);
+
+    // Only record anonymous mmaps; skip file-backed, device, etc.
+    if (ptr != MAP_FAILED && (flags & MAP_ANONYMOUS)) {
+        uintptr_t hash = record_backtrace(length);
+        #ifdef CSV
+        fprintf(outfile, "%f,%d,%zu,%p,%zd\n",
+                elapsed_time(), AllocKind::MMAP_KIND, length, ptr, hash);
+        #else
+        Alloc alloc(elapsed_time(), AllocKind::MMAP_KIND, length, ptr, hash);
+        fwrite(&alloc, 1, sizeof(alloc), outfile);
+        #endif
+    }
+
+    end_call();
+    return ptr;
+}
+
+int munmap(void *addr, size_t length) {
+    // Pre-init fallback
+    if (!real_munmap) {
+        return (int)syscall(SYS_munmap, addr, length);
+    }
+    if (start_call()) return real_munmap(addr, length);
+
+    int rv = real_munmap(addr, length);
+
+    // No backtrace for munmap — same design as free().
+    // Store length as size so the post-processor can use it if needed,
+    // but pairing is done by ptr lookup against the MMAP_KIND record.
+    #ifdef CSV
+    fprintf(outfile, "%f,%d,%zu,%p,%zd\n",
+            elapsed_time(), AllocKind::MUNMAP_KIND, length, addr, (uintptr_t)0);
+    #else
+    Alloc alloc(elapsed_time(), AllocKind::MUNMAP_KIND, length, addr, 0);
+    fwrite(&alloc, 1, sizeof(alloc), outfile);
+    #endif
+
+    end_call();
+    return rv;
+}
+
+void* mremap(void *old_address, size_t old_size, size_t new_size, int flags, ...) {
+    // Pre-init fallback: real_mremap not yet resolved (happens during dlsym
+    // init). Use the raw syscall to avoid a circular dependency.
+    if (!real_mremap) {
+        void *ret;
+        if (flags & MREMAP_FIXED) {
+            va_list ap;
+            va_start(ap, flags);
+            void *new_address = va_arg(ap, void*);
+            va_end(ap);
+            ret = (void *)syscall(SYS_mremap, old_address, old_size, new_size,
+                                   flags, new_address);
+        } else {
+            ret = (void *)syscall(SYS_mremap, old_address, old_size, new_size,
+                                   flags);
+        }
+        return (ret == (void *)-1) ? MAP_FAILED : ret;
+    }
+
+    if (start_call()) {
+        if (flags & MREMAP_FIXED) {
+            va_list ap;
+            va_start(ap, flags);
+            void *new_address = va_arg(ap, void*);
+            va_end(ap);
+            return real_mremap(old_address, old_size, new_size, flags,
+                                new_address);
+        }
+        return real_mremap(old_address, old_size, new_size, flags);
+    }
+
+    void *ret;
+    if (flags & MREMAP_FIXED) {
+        va_list ap;
+        va_start(ap, flags);
+        void *new_address = va_arg(ap, void*);
+        va_end(ap);
+        ret = real_mremap(old_address, old_size, new_size, flags,
+                           new_address);
+    } else {
+        ret = real_mremap(old_address, old_size, new_size, flags);
+    }
+
+    // mremap fails by returning MAP_FAILED, never NULL. On failure the
+    // original mapping at old_address is left completely valid/untouched,
+    // so only log the close/open pair when the call actually succeeded.
+    if (ret != MAP_FAILED) {
+        // Close event for the old mapping — mirrors munmap/free logging.
+        #ifdef CSV
+        fprintf(outfile, "%f,%d,%zu,%p,%zd\n",
+                elapsed_time(), AllocKind::MUNMAP_KIND, 0, old_address, (uintptr_t)0);
+        #else
+        Alloc close_alloc(elapsed_time(), AllocKind::MUNMAP_KIND, 0, old_address, 0);
+        fwrite(&close_alloc, 1, sizeof(close_alloc), outfile);
+        #endif
+
+        // Open event for the new mapping — mirrors mmap logging.
+        uintptr_t hash = record_backtrace(new_size);
+        #ifdef CSV
+        fprintf(outfile, "%f,%d,%zu,%p,%zd\n",
+                elapsed_time(), AllocKind::MREMAP_KIND, new_size, ret, hash);
+        #else
+        Alloc alloc(elapsed_time(), AllocKind::MREMAP_KIND, new_size, ret, hash);
+        fwrite(&alloc, 1, sizeof(alloc), outfile);
+        #endif
+    }
+
+    end_call();
+    return ret;
+}
+#endif // TRACE_MMAP

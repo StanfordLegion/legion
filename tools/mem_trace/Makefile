@@ -16,8 +16,8 @@
 
 all: mem_trace.so mem_trace_csv
 
-mem_trace.so: mem_trace.cc faults.cc mem_trace.h faults.h
-	g++ -shared -fPIC -o mem_trace.so mem_trace.cc faults.cc -lpthread -ldl -rdynamic -fpermissive -O3
+mem_trace.so: mem_trace.cc mem_trace.h backtrace_record.h
+	g++ -shared -fPIC -o mem_trace.so mem_trace.cc -lpthread -ldl -rdynamic -O3
 
-mem_trace_csv: mem_trace_csv.cc mem_trace.h
-	g++ -o mem_trace_csv -O3 mem_trace_csv.cc
+mem_trace_csv: mem_trace_csv.cc mem_trace.h backtrace_record.h
+	g++ -o mem_trace_csv mem_trace_csv.cc -O3

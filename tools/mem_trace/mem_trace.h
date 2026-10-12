@@ -26,7 +26,13 @@ enum AllocKind
   MEMALIGN_KIND = 4,
   POSIXMEMALIGN_KIND = 5,
   VALLOC_KIND = 6,
-  FREE_KIND = 7
+  FREE_KIND = 7,
+  MMAP_KIND = 8,
+  MUNMAP_KIND = 9,
+  ALIGNED_ALLOC_KIND = 10,
+  REALLOCARRAY_KIND = 11,
+  PVALLOC_KIND = 12,
+  MREMAP_KIND = 13
 };
 
 typedef struct Alloc {
