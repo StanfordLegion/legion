@@ -63,6 +63,47 @@ namespace Legion {
     };
 
     /**
+     * \class IndexAttachProjectionFunctor
+     * A functional projection functor shared by all index space attach and
+     * detach operations. The region requirement carries the ordered list of
+     * index spaces for the points as its projection arguments and the point
+     * selects its entry by the offset computed from the launch domain.
+     */
+    class IndexAttachProjectionFunctor : public ProjectionFunctor {
+    public:
+      // Reserved below the first static projection ID so it can never
+      // collide with application, static, dynamic, or library IDs
+      static constexpr ProjectionID PROJECTION_ID =
+          LEGION_MAX_APPLICATION_PROJECTION_ID;
+    public:
+      IndexAttachProjectionFunctor(Legion::Runtime* rt);
+      virtual ~IndexAttachProjectionFunctor(void);
+    public:
+      using ProjectionFunctor::project;
+      virtual LogicalRegion project(
+          LogicalRegion upper_bound, const DomainPoint& point,
+          const Domain& launch_domain) override;
+      virtual LogicalRegion project(
+          LogicalPartition upper_bound, const DomainPoint& point,
+          const Domain& launch_domain) override;
+      virtual LogicalRegion project(
+          LogicalRegion upper_bound, const DomainPoint& point,
+          const Domain& launch_domain, const void* args, size_t size) override;
+      virtual LogicalRegion project(
+          LogicalPartition upper_bound, const DomainPoint& point,
+          const Domain& launch_domain, const void* args, size_t size) override;
+      virtual bool is_functional(void) const override;
+      virtual unsigned get_depth(void) const override;
+    public:
+      static unsigned compute_offset(
+          const DomainPoint& point, const Domain& launch);
+    protected:
+      static IndexSpace select_handle(
+          const DomainPoint& point, const Domain& launch, const void* args,
+          size_t size);
+    };
+
+    /**
      * \class ProjectionPoint
      * An abstract class for passing to projection functions
      * for recording the results of a projection

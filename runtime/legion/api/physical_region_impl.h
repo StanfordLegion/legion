@@ -179,8 +179,15 @@ namespace Legion {
       size_t size(void) const;
       void set_region(unsigned index, PhysicalRegionImpl* region);
       PhysicalRegion get_region(unsigned index) const;
-      void set_projection(ProjectionID pid);
+      // Remember the projection the attach used so the detach can
+      // reproduce it, including the ordered index spaces of all points
+      void set_projection(
+          ProjectionID pid, const std::vector<IndexSpace>& spaces);
       inline ProjectionID get_projection(void) const { return pid; }
+      inline const std::vector<IndexSpace>& get_projection_spaces(void) const
+      {
+        return projection_spaces;
+      }
       Future detach(
           InnerContext* context, IndexDetachOp* op, const bool flush,
           const bool unordered, Provenance* provenance);
@@ -193,6 +200,7 @@ namespace Legion {
       const LogicalRegion parent;
     protected:
       std::vector<PhysicalRegion> regions;
+      std::vector<IndexSpace> projection_spaces;
       ProjectionID pid;
       bool detached;
     };

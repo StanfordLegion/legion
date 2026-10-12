@@ -137,7 +137,6 @@ namespace Legion {
       virtual void trigger_complete(ApEvent effects_done) override;
       virtual void trigger_commit(void) override;
       virtual unsigned find_parent_index(unsigned idx) override;
-      virtual bool are_all_direct_children(bool local) { return local; }
       virtual size_t get_collective_points(void) const override;
       virtual RtEvent find_pointwise_dependence(
           const DomainPoint& point, GenerationID gen, bool intra_space,
@@ -385,7 +384,6 @@ namespace Legion {
       virtual void trigger_prepipeline_stage(void) override;
       virtual void trigger_dependence_analysis(void) override;
       virtual void trigger_ready(void) override;
-      virtual bool are_all_direct_children(bool local) override;
       virtual void finish_check_point_requirements(
           std::map<unsigned, std::vector<std::pair<DomainPoint, Domain> > >&
               point_domains) override;

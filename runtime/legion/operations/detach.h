@@ -142,6 +142,8 @@ namespace Legion {
       }
     protected:
       void log_requirement(void);
+      // Reproduce the projection the attach used from the external resources
+      void restore_projection(void);
     protected:
       RegionRequirement requirement;
       ExternalResources resources;

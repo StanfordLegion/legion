@@ -540,6 +540,123 @@ namespace Legion {
     }
 
     /////////////////////////////////////////////////////////////
+    // Index Attach Projection Functor
+    /////////////////////////////////////////////////////////////
+
+    //--------------------------------------------------------------------------
+    IndexAttachProjectionFunctor::IndexAttachProjectionFunctor(
+        Legion::Runtime* rt)
+      : ProjectionFunctor(rt)
+    //--------------------------------------------------------------------------
+    { }
+
+    //--------------------------------------------------------------------------
+    IndexAttachProjectionFunctor::~IndexAttachProjectionFunctor(void)
+    //--------------------------------------------------------------------------
+    { }
+
+    //--------------------------------------------------------------------------
+    LogicalRegion IndexAttachProjectionFunctor::project(
+        LogicalRegion upper_bound, const DomainPoint& point,
+        const Domain& launch_domain)
+    //--------------------------------------------------------------------------
+    {
+      // The index space list always arrives as projection arguments
+      std::abort();
+    }
+
+    //--------------------------------------------------------------------------
+    LogicalRegion IndexAttachProjectionFunctor::project(
+        LogicalPartition upper_bound, const DomainPoint& point,
+        const Domain& launch_domain)
+    //--------------------------------------------------------------------------
+    {
+      // The index space list always arrives as projection arguments
+      std::abort();
+    }
+
+    //--------------------------------------------------------------------------
+    LogicalRegion IndexAttachProjectionFunctor::project(
+        LogicalRegion upper_bound, const DomainPoint& point,
+        const Domain& launch_domain, const void* args, size_t size)
+    //--------------------------------------------------------------------------
+    {
+      const IndexSpace handle = select_handle(point, launch_domain, args, size);
+      return runtime->get_logical_subregion_by_tree(
+          handle, upper_bound.get_field_space(), upper_bound.get_tree_id());
+    }
+
+    //--------------------------------------------------------------------------
+    LogicalRegion IndexAttachProjectionFunctor::project(
+        LogicalPartition upper_bound, const DomainPoint& point,
+        const Domain& launch_domain, const void* args, size_t size)
+    //--------------------------------------------------------------------------
+    {
+      const IndexSpace handle = select_handle(point, launch_domain, args, size);
+      return runtime->get_logical_subregion_by_tree(
+          handle, upper_bound.get_field_space(), upper_bound.get_tree_id());
+    }
+
+    //--------------------------------------------------------------------------
+    bool IndexAttachProjectionFunctor::is_functional(void) const
+    //--------------------------------------------------------------------------
+    {
+      return true;
+    }
+
+    //--------------------------------------------------------------------------
+    unsigned IndexAttachProjectionFunctor::get_depth(void) const
+    //--------------------------------------------------------------------------
+    {
+      // Some depth >0 means the runtime can't analyze it
+      return std::numeric_limits<unsigned>::max();
+    }
+
+    //--------------------------------------------------------------------------
+    /*static*/ unsigned IndexAttachProjectionFunctor::compute_offset(
+        const DomainPoint& point, const Domain& launch)
+    //--------------------------------------------------------------------------
+    {
+      if (point.get_dim() == 2)
+      {
+        const Point<2> p = point;
+        // Control replication case, see if we're compacted or not
+        if (launch.dense() && (launch.lo()[0] == 0))
+        {
+          // Dense means that all the shards had the same number of points
+          // so we can compute where our offset is based on that
+          const Rect<2> bounds = launch;
+          return p[0] * (bounds.hi[1] - bounds.lo[1] + 1) + p[1];
+        }
+        else
+        {
+          // We computed prefix sums for the non-dense case so whatever
+          // the second dimension is is the one that says which space we are
+          return p[1];
+        }
+      }
+      else
+      {
+        const Point<1> p = point;
+        return p[0];
+      }
+    }
+
+    //--------------------------------------------------------------------------
+    /*static*/ IndexSpace IndexAttachProjectionFunctor::select_handle(
+        const DomainPoint& point, const Domain& launch, const void* args,
+        size_t size)
+    //--------------------------------------------------------------------------
+    {
+      legion_assert(args != nullptr);
+      legion_assert((size % sizeof(IndexSpace)) == 0);
+      const IndexSpace* handles = static_cast<const IndexSpace*>(args);
+      const unsigned offset = compute_offset(point, launch);
+      legion_assert(offset < (size / sizeof(IndexSpace)));
+      return handles[offset];
+    }
+
+    /////////////////////////////////////////////////////////////
     // Projection Function
     /////////////////////////////////////////////////////////////
 

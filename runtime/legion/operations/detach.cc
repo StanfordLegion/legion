@@ -17,6 +17,7 @@
 #include "legion/analysis/filter.h"
 #include "legion/analysis/update.h"
 #include "legion/contexts/replicate.h"
+#include "legion/api/functors_impl.h"
 #include "legion/api/future_impl.h"
 #include "legion/api/physical_region_impl.h"
 #include "legion/managers/shard.h"
@@ -461,10 +462,26 @@ namespace Legion {
     void IndexDetachOp::trigger_dependence_analysis(void)
     //--------------------------------------------------------------------------
     {
-      // Get the projection ID which we know is valid on the external resources
-      requirement.projection = resources.impl->get_projection();
+      restore_projection();
       log_requirement();
       analyze_region_requirements(launch_space);
+    }
+
+    //--------------------------------------------------------------------------
+    void IndexDetachOp::restore_projection(void)
+    //--------------------------------------------------------------------------
+    {
+      // Get the projection ID which we know is valid on the external resources
+      requirement.projection = resources.impl->get_projection();
+      legion_assert(
+          requirement.projection ==
+          IndexAttachProjectionFunctor::PROJECTION_ID);
+      // The shared attach functor needs the same ordered index spaces
+      // that the attach handed it as its projection arguments
+      const std::vector<IndexSpace>& spaces =
+          resources.impl->get_projection_spaces();
+      requirement.set_projection_args(
+          spaces.data(), spaces.size() * sizeof(IndexSpace));
     }
 
     //--------------------------------------------------------------------------
@@ -1044,8 +1061,7 @@ namespace Legion {
       legion_assert(sharding_function != nullptr);
       ReplicateContext* repl_ctx =
           legion_safe_cast<ReplicateContext*>(parent_ctx);
-      // Get the projection ID which we know is valid on the external resources
-      requirement.projection = resources.impl->get_projection();
+      restore_projection();
       log_requirement();
       analyze_region_requirements(launch_space, sharding_function);
       create_collective_rendezvous(requirement.parent.get_tree_id(), 0);
