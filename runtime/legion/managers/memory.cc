@@ -4625,7 +4625,7 @@ namespace Legion {
       if (!is_owner)
       {
         MemoryPool* result = nullptr;
-        const RtEvent ready = Runtime::create_rt_user_event();
+        const RtUserEvent ready = Runtime::create_rt_user_event();
         CreatePoolRequest rez;
         {
           RezCheck z(rez);
