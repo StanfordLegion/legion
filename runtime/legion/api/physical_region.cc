@@ -1510,11 +1510,14 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
-    void ExternalResourcesImpl::set_projection(ProjectionID id)
+    void ExternalResourcesImpl::set_projection(
+        ProjectionID id, const std::vector<IndexSpace>& spaces)
     //--------------------------------------------------------------------------
     {
       legion_assert(pid == 0);
+      legion_assert(projection_spaces.empty());
       pid = id;
+      projection_spaces = spaces;
     }
 
     //--------------------------------------------------------------------------

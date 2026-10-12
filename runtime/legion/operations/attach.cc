@@ -15,6 +15,7 @@
 
 #include "legion/operations/attach.h"
 #include "legion/analysis/overwrite.h"
+#include "legion/api/functors_impl.h"
 #include "legion/contexts/replicate.h"
 #include "legion/api/physical_region_impl.h"
 #include "legion/managers/shard.h"
@@ -621,20 +622,16 @@ namespace Legion {
     void IndexAttachOp::trigger_dependence_analysis(void)
     //--------------------------------------------------------------------------
     {
-      // Compute the projection function id for this requirement
+      // Use the shared attach functor and hand it the ordered list of
+      // index spaces for the points as the projection arguments
       std::vector<IndexSpace> spaces(points.size());
       for (unsigned idx = 0; idx < points.size(); idx++)
         spaces[idx] = points[idx]->get_requirement().region.get_index_space();
-      if (requirement.handle_type == LEGION_PARTITION_PROJECTION)
-        requirement.projection = parent_ctx->compute_index_attach_projection(
-            runtime->get_node(requirement.partition.index_partition), this,
-            0 /*start*/, spaces.size(), spaces);
-      else
-        requirement.projection = parent_ctx->compute_index_attach_projection(
-            runtime->get_node(requirement.region.index_space), this,
-            0 /*start*/, spaces.size(), spaces);
+      requirement.projection = IndexAttachProjectionFunctor::PROJECTION_ID;
+      requirement.set_projection_args(
+          spaces.data(), spaces.size() * sizeof(IndexSpace));
       // Save this for later when we go to detach it
-      resources.impl->set_projection(requirement.projection);
+      resources.impl->set_projection(requirement.projection, spaces);
       log_requirement();
       analyze_region_requirements(launch_space);
     }
@@ -1850,19 +1847,16 @@ namespace Legion {
     //--------------------------------------------------------------------------
     {
       legion_assert(sharding_function != nullptr);
+      // Use the shared attach functor and hand it the ordered list of
+      // index spaces for the points of all shards as the projection arguments
       std::vector<IndexSpace> spaces;
       unsigned local_start = 0;
-      size_t local_size = collective->get_spaces(spaces, local_start);
-      if (requirement.handle_type == LEGION_PARTITION_PROJECTION)
-        requirement.projection = parent_ctx->compute_index_attach_projection(
-            runtime->get_node(requirement.partition.index_partition), this,
-            local_start, local_size, spaces, false /*can use identity*/);
-      else
-        requirement.projection = parent_ctx->compute_index_attach_projection(
-            runtime->get_node(requirement.region.index_space), this,
-            local_start, local_size, spaces, false /*can use identity*/);
+      collective->get_spaces(spaces, local_start);
+      requirement.projection = IndexAttachProjectionFunctor::PROJECTION_ID;
+      requirement.set_projection_args(
+          spaces.data(), spaces.size() * sizeof(IndexSpace));
       // Save this for later when we go to detach it
-      resources.impl->set_projection(requirement.projection);
+      resources.impl->set_projection(requirement.projection, spaces);
       log_requirement();
       analyze_region_requirements(launch_space, sharding_function);
       // Always perform a collective rendezvous for these points
@@ -1922,18 +1916,6 @@ namespace Legion {
       else  // Second time through call the base class since we have the
             // results
         IndexAttachOp::finish_check_point_requirements(point_domains);
-    }
-
-    //--------------------------------------------------------------------------
-    bool ReplIndexAttachOp::are_all_direct_children(bool local)
-    //--------------------------------------------------------------------------
-    {
-      ReplicateContext* repl_ctx =
-          legion_safe_cast<ReplicateContext*>(parent_ctx);
-      AllReduceCollective<ProdReduction<bool>, false> all_direct_children(
-          repl_ctx, repl_ctx->get_next_collective_index(
-                        COLLECTIVE_LOC_27, true /*logical*/));
-      return all_direct_children.sync_all_reduce(local);
     }
 
     /////////////////////////////////////////////////////////////

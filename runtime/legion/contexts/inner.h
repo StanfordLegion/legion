@@ -248,33 +248,6 @@ namespace Legion {
         unsigned index;
         bool ancestor;
       };
-      class AttachProjectionFunctor : public ProjectionFunctor {
-      public:
-        AttachProjectionFunctor(
-            ProjectionID pid, std::vector<IndexSpace>&& spaces);
-        virtual ~AttachProjectionFunctor(void) { }
-      public:
-        using ProjectionFunctor::project;
-        virtual LogicalRegion project(
-            LogicalRegion upper_bound, const DomainPoint& point,
-            const Domain& launch_domain);
-        virtual LogicalRegion project(
-            LogicalPartition upper_bound, const DomainPoint& point,
-            const Domain& launch_domain);
-      public:
-        virtual bool is_functional(void) const { return true; }
-        // Some depth >0 means the runtime can't analyze it
-        virtual unsigned get_depth(void) const
-        {
-          return std::numeric_limits<unsigned>::max();
-        }
-      public:
-        static unsigned compute_offset(
-            const DomainPoint& point, const Domain& launch);
-      public:
-        const std::vector<IndexSpace> handles;
-        const ProjectionID pid;
-      };
       typedef CollectiveViewCreatorBase::CollectiveResult CollectiveResult;
     public:
       InnerContext(
@@ -748,10 +721,6 @@ namespace Legion {
       virtual RegionTreeNode* compute_index_attach_upper_bound(
           const IndexAttachLauncher& launcher,
           const std::vector<unsigned>& indexes);
-      ProjectionID compute_index_attach_projection(
-          IndexTreeNode* node, IndexAttachOp* op, unsigned local_start,
-          size_t local_size, std::vector<IndexSpace>& spaces,
-          const bool can_use_identity = false);
       virtual Future detach_resource(
           PhysicalRegion region, const bool flush, const bool unordered,
           Provenance* provenance = nullptr) override;
@@ -1307,11 +1276,6 @@ namespace Legion {
       };
       std::list<FillViewEntry> fill_view_cache;
       static const size_t MAX_FILL_VIEW_CACHE_SIZE = 64;
-    protected:
-      // This data structure should only be accessed during the logical
-      // analysis stage of the pipeline and therefore no lock is needed
-      std::map<IndexTreeNode*, std::vector<AttachProjectionFunctor*> >
-          attach_functions;
     protected:
       // Resources that can build up over a task's lifetime
       ctx::deque<Reservation> context_locks;

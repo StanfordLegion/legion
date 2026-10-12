@@ -780,6 +780,12 @@ namespace Legion {
           0, new IdentityProjectionFunctor(this->external),
           false /*need check*/, true /*was preregistered*/, nullptr,
           true /*preregistered*/);
+      // See Runtime::get_current_static_projection_id for how we get this ID
+      register_projection_functor(
+          IndexAttachProjectionFunctor::PROJECTION_ID,
+          new IndexAttachProjectionFunctor(this->external),
+          false /*need check*/, true /*was preregistered*/, nullptr,
+          true /*preregistered*/);
     }
 
     //--------------------------------------------------------------------------
@@ -2406,8 +2412,9 @@ namespace Legion {
     /*static*/ ProjectionID& Runtime::get_current_static_projection_id(void)
     //--------------------------------------------------------------------------
     {
+      // + 1 since we use the first one for the index attach functor
       static ProjectionID current_projection_id =
-          LEGION_MAX_APPLICATION_PROJECTION_ID;
+          LEGION_MAX_APPLICATION_PROJECTION_ID + 1;
       return current_projection_id;
     }
 
@@ -2436,6 +2443,15 @@ namespace Legion {
       {
         Error error(LEGION_INTERFACE_EXCEPTION);
         error << "ProjectionID zero is reserved.";
+        error.raise();
+      }
+      // See Runtime::get_current_static_projection_id for the reserved IDs
+      else if (
+          need_zero_check && (pid >= LEGION_MAX_APPLICATION_PROJECTION_ID) &&
+          (pid < (LEGION_MAX_APPLICATION_PROJECTION_ID + 1)))
+      {
+        Error error(LEGION_INTERFACE_EXCEPTION);
+        error << "ProjectionID " << pid << " is reserved for the runtime.";
         error.raise();
       }
       if (!preregistered && !inside_registration_callback && !silence_warnings)
@@ -2497,6 +2513,15 @@ namespace Legion {
       {
         Error error(LEGION_INTERFACE_EXCEPTION);
         error << "ProjectionID zero is reserved.";
+        error.raise();
+      }
+      // See Runtime::get_current_static_projection_id for the reserved IDs
+      else if (
+          (pid >= LEGION_MAX_APPLICATION_PROJECTION_ID) &&
+          (pid < (LEGION_MAX_APPLICATION_PROJECTION_ID + 1)))
+      {
+        Error error(LEGION_INTERFACE_EXCEPTION);
+        error << "ProjectionID " << pid << " is reserved for the runtime.";
         error.raise();
       }
       std::map<ProjectionID, ProjectionFunctor*>& pending_projection_functors =
@@ -2727,6 +2752,15 @@ namespace Legion {
         error << "ERROR: ShardingID zero is reserved.";
         error.raise();
       }
+      // See Runtime::get_current_static_sharding_id for the reserved IDs
+      else if (
+          need_zero_check && (sid >= LEGION_MAX_APPLICATION_SHARDING_ID) &&
+          (sid < (LEGION_MAX_APPLICATION_SHARDING_ID + 2)))
+      {
+        Error error(LEGION_INTERFACE_EXCEPTION);
+        error << "ERROR: ShardingID " << sid << " is reserved for the runtime.";
+        error.raise();
+      }
       if (!preregistered && !inside_registration_callback && !silence_warnings)
       {
         Warning warning;
@@ -2791,6 +2825,15 @@ namespace Legion {
       {
         Error error(LEGION_INTERFACE_EXCEPTION);
         error << "ERROR: ShardingID zero is reserved.";
+        error.raise();
+      }
+      // See Runtime::get_current_static_sharding_id for the reserved IDs
+      else if (
+          (sid >= LEGION_MAX_APPLICATION_SHARDING_ID) &&
+          (sid < (LEGION_MAX_APPLICATION_SHARDING_ID + 2)))
+      {
+        Error error(LEGION_INTERFACE_EXCEPTION);
+        error << "ERROR: ShardingID " << sid << " is reserved for the runtime.";
         error.raise();
       }
       std::map<ShardingID, ShardingFunctor*>& pending_sharding_functors =
@@ -3138,23 +3181,6 @@ namespace Legion {
       else
         return runtime->find_concurrent_coloring_functor(
             cid, true /*can fail*/);
-    }
-
-    //--------------------------------------------------------------------------
-    void Runtime::unregister_projection_functor(ProjectionID pid)
-    //--------------------------------------------------------------------------
-    {
-      legion_assert(runtime_started);
-      AutoLock p_lock(projection_lock);
-      std::map<ProjectionID, ProjectionFunction*>::iterator finder =
-          projection_functions.find(pid);
-      if (finder != projection_functions.end())
-      {
-        delete finder->second;
-        projection_functions.erase(finder);
-        return;
-      }
-      std::abort();
     }
 
     //--------------------------------------------------------------------------
