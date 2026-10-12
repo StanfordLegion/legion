@@ -6561,6 +6561,13 @@ namespace Legion {
             get_unique_index_space_id(), get_unique_index_tree_id(), type_tag);
         IndexSpaceNode* node = temp_expr->create_node(
             result, RtEvent::NO_RT_EVENT, provenance, nullptr /*mapping*/);
+        // The expression copied the domain into its own index space, so the
+        // original sparsity map still needs to be released if we own it.
+        if (take_ownership)
+        {
+          Domain copy = domain;
+          copy.destroy();
+        }
         LegionSpy::log_top_index_space(
             result.get_id(), address_space,
             (provenance == nullptr) ? std::string_view() : provenance->human);

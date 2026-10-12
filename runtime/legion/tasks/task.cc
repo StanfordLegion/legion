@@ -1587,7 +1587,7 @@ namespace Legion {
           req.privilege, req.prop, req.redop, req.parent.index_space.get_id());
       LegionSpy::log_requirement_fields(uid, idx, req.privilege_fields);
       if (proj)
-        LegionSpy::log_requirement_projection(uid, idx, req.projection);
+        LegionSpy::log_requirement_projection(uid, idx, req);
     }
 
     /////////////////////////////////////////////////////////////

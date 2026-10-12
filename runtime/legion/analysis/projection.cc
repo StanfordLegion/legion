@@ -757,8 +757,7 @@ namespace Legion {
         // Should only be one color
         legion_assert((it->first + 1) == it->second);
         if (local_children.empty())
-          local_children[it->first] =
-              new ProjectionPartition(region->get_child(it->first));
+          add_child(new ProjectionPartition(region->get_child(it->first)));
         else
           legion_assert(local_children.find(it->first) != local_children.end());
         legion_assert(local_children.size() == 1);

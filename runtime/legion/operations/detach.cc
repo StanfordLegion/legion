@@ -623,7 +623,7 @@ namespace Legion {
             requirement.prop, requirement.redop,
             requirement.parent.index_space.get_id());
       LegionSpy::log_requirement_projection(
-          unique_op_id, 0 /*index*/, requirement.projection);
+          unique_op_id, 0 /*index*/, requirement);
       LegionSpy::log_requirement_fields(
           unique_op_id, 0 /*index*/, requirement.privilege_fields);
     }

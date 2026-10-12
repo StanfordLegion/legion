@@ -16,7 +16,9 @@
 #ifndef __LEGION_SPY_H__
 #define __LEGION_SPY_H__
 
+#include "legion/api/requirements.h"
 #include "legion/tools/types.h"
+#include "legion/utilities/hasher.h"
 
 namespace Legion {
   namespace Internal {
@@ -704,12 +706,27 @@ namespace Legion {
       }
 
       static inline void log_requirement_projection(
-          UniqueID unique_id, unsigned index, ProjectionID pid)
+          UniqueID unique_id, unsigned index, const RegionRequirement& req)
       {
         if (spy_logging_level > NO_SPY_LOGGING)
+        {
+          unsigned long long args_hash = 0;
+          if (req.projection_args_size > 0)
+          {
+            // Hash the bytes, not the buffer address, so identical arguments
+            // have the same identity across processes and shards. The hasher
+            // includes the length; collisions are possible after folding to
+            // 64 bits. Use zero for requirements without arguments.
+            Murmur3Hasher hasher;
+            hasher.hash(req.projection_args, req.projection_args_size);
+            uint64_t hashes[2];
+            hasher.finalize(hashes);
+            args_hash = hashes[0] ^ hashes[1];
+          }
           log_spy.print(
-              "Logical Requirement Projection %llu %u %u", unique_id, index,
-              pid);
+              "Logical Requirement Projection %llu %u %u %llu", unique_id,
+              index, req.projection, args_hash);
+        }
       }
 
       template<int DIM, typename T>

@@ -92,6 +92,9 @@ legion_cxx_tests = [
     ['test/output_requirements/output_requirements', ['-empty', '-index']],
     ['test/output_requirements/output_requirements', ['-empty', '-index', '-replicate']],
     ['test/disjoint_complete/disjoint_complete', []],
+    ['test/projection_args/projection_args', ['-ll:report_sparsity_leaks']],
+    ['test/projection_args/projection_args', ['-ll:cpu', '4', '-replicate', '-ll:report_sparsity_leaks']],
+    ['test/projection_args/projection_args', ['-ll:cpu', '8', '-replicate', '-ll:report_sparsity_leaks']],
     ['test/reduce_future/reduce_future', ['-ll:cpu', '4']],
     ['test/nested_replication/nested_replication', ['-ll:cpu', '4']],
     ['test/ctrl_repl_safety/ctrl_repl_safety', [':0:0', '-ll:cpu', '4']],
@@ -339,6 +342,16 @@ def run_test_legion_cxx(launcher, root_dir, tmp_dir, bin_dir, env, thread_count,
     flags = ['-logfile', 'out_%.log']
     flags.extend(get_default_args(env))
     run_cxx(legion_cxx_tests, flags, launcher, root_dir, bin_dir, env, thread_count, timelimit)
+    if env['USE_SPY'] == '1':
+        cmd([sys.executable, os.path.join(root_dir, 'tools', 'test_spy.py')], env=env)
+        executable = os.path.join(bin_dir or os.path.join(root_dir, 'test', 'projection_args'), 'projection_args')
+        # The Makefile runner removes executables when changing directories.
+        if not bin_dir:
+            cmd([make_exe, '-C', os.path.dirname(executable), '-j', str(thread_count)], env=env)
+        verifier = os.path.join(root_dir, 'test', 'projection_args', 'verify.py')
+        for extra_flags in ([], ['-ll:cpu', '4', '-replicate'], ['-ll:cpu', '8', '-replicate']):
+            cmd([sys.executable, verifier] + launcher + [executable] +
+                get_default_args(env) + extra_flags, env=env, timelimit=timelimit)
 
 def run_test_legion_network_cxx(launcher, root_dir, tmp_dir, bin_dir, env, thread_count, timelimit):
     flags = ['-logfile', 'out_%.log']
