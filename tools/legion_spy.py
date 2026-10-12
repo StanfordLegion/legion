@@ -4204,7 +4204,8 @@ class LogicalState(object):
                 self.current_redop = req.redop
             else:
                 self.projection_mode = OPEN_READ_WRITE
-            self.projection_epoch.append((req.projection_function, 
+            self.projection_epoch.append((req.projection_function,
+                                          req.projection_args_hash,
                                           op.get_index_launch_shape()))
         return next_open
 
@@ -4407,7 +4408,7 @@ class LogicalState(object):
                 # read-only user, then there is nothing we need to do
                 same_func_and_shape = True
                 current_shape = op.get_index_launch_shape()
-                for func,shape in self.projection_epoch:
+                for func,args_hash,shape in self.projection_epoch:
                     # We can stay in shallow disjoint mode if the
                     # next user is going to be reading only
                     if shallow_disjoint and func.depth != 0:
@@ -4415,7 +4416,8 @@ class LogicalState(object):
                         if not same_func_and_shape:
                             break
                     if same_func_and_shape:
-                        if func is not req.projection_function:
+                        if func is not req.projection_function or \
+                                args_hash != req.projection_args_hash:
                             same_func_and_shape = False
                             if not shallow_disjoint:
                                 break
@@ -6064,7 +6066,7 @@ class CollectiveRendezvous(object):
 class Requirement(object):
     __slots__ = ['state', 'index', 'is_reg', 'index_node', 'field_space', 'tid',
                  'logical_node', 'priv', 'coher', 'redop', 'fields', 'parent',
-                 'projection_function']
+                 'projection_function', 'projection_args_hash']
     def __init__(self, state, index, is_reg, index_node, field_space, 
                  tid, logical_node, priv, coher, redop, parent):
         self.state = state
@@ -6080,6 +6082,7 @@ class Requirement(object):
         self.parent = parent
         self.fields = list()
         self.projection_function = None
+        self.projection_args_hash = 0
 
     def print_requirement(self):
         if self.is_reg:
@@ -6104,11 +6107,13 @@ class Requirement(object):
         field = self.field_space.get_field(fid)
         self.fields.append(field)
 
-    def set_projection_function(self, proj_func):
+    def set_projection_function(self, proj_func, args_hash=0):
         if self.projection_function:
             assert proj_func is self.projection_function
+            assert args_hash == self.projection_args_hash
         else:
             self.projection_function = proj_func
+            self.projection_args_hash = args_hash
 
     def is_no_access(self):
         return self.priv == NO_ACCESS
@@ -6581,10 +6586,10 @@ class Operation(object):
         assert index in self.reqs
         self.reqs[index].add_field(fid)
 
-    def set_projection_function(self, index, proj_func):
+    def set_projection_function(self, index, proj_func, args_hash=0):
         assert self.reqs is not None
         assert index in self.reqs
-        self.reqs[index].set_projection_function(proj_func)
+        self.reqs[index].set_projection_function(proj_func, args_hash)
 
     def add_mapping_decision(self, index, fid, inst):
         if self.mappings is None:
@@ -12568,7 +12573,7 @@ projection_func_pat     = re.compile(
     prefix+"Projection Function (?P<pid>[0-9]+) (?P<depth>[0-9]+) (?P<invertible>[0-1])")
 req_proj_pat            = re.compile(
     prefix+"Logical Requirement Projection (?P<uid>[0-9]+) (?P<index>[0-9]+) "+
-           "(?P<pid>[0-9]+)")
+           "(?P<pid>[0-9]+)(?: (?P<args_hash>[0-9]+))?")
 index_launch_domain_pat = re.compile(
     prefix+"Index Launch Rect (?P<uid>[0-9]+) (?P<dim>[0-9]+) (?P<rem>.*)")
 mapping_dep_pat         = re.compile(
@@ -12916,7 +12921,9 @@ def parse_legion_spy_line(line, state):
         op = state.get_operation(int(m.group('uid')))
         index = int(m.group('index'))
         func = state.get_projection_function(int(m.group('pid')))
-        op.set_projection_function(index, func)
+        # Logs predating projection argument hashing have no fourth field.
+        args_hash = int(m.group('args_hash')) if m.group('args_hash') else 0
+        op.set_projection_function(index, func, args_hash)
         return True
     m = index_launch_domain_pat.match(line)
     if m is not None:

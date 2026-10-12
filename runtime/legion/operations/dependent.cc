@@ -460,7 +460,7 @@ namespace Legion {
             requirement.prop, requirement.redop,
             requirement.parent.index_space.get_id());
         LegionSpy::log_requirement_projection(
-            unique_op_id, 0 /*idx*/, requirement.projection);
+            unique_op_id, 0 /*idx*/, requirement);
         log_launch_space(launch_space->handle);
       }
       else

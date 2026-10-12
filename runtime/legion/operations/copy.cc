@@ -3022,8 +3022,7 @@ namespace Legion {
         LegionSpy::log_requirement_fields(
             unique_op_id, idx, req.instance_fields);
         if (proj)
-          LegionSpy::log_requirement_projection(
-              unique_op_id, idx, req.projection);
+          LegionSpy::log_requirement_projection(unique_op_id, idx, req);
       }
       for (unsigned idx = 0; idx < dst_requirements.size(); idx++)
       {
@@ -3046,7 +3045,7 @@ namespace Legion {
             unique_op_id, src_requirements.size() + idx, req.instance_fields);
         if (proj)
           LegionSpy::log_requirement_projection(
-              unique_op_id, src_requirements.size() + idx, req.projection);
+              unique_op_id, src_requirements.size() + idx, req);
       }
       if (!src_indirect_requirements.empty())
       {
@@ -3073,7 +3072,7 @@ namespace Legion {
               unique_op_id, offset + idx, req.privilege_fields);
           if (proj)
             LegionSpy::log_requirement_projection(
-                unique_op_id, offset + idx, req.projection);
+                unique_op_id, offset + idx, req);
         }
       }
       if (!dst_indirect_requirements.empty())
@@ -3103,7 +3102,7 @@ namespace Legion {
               unique_op_id, offset + idx, req.privilege_fields);
           if (proj)
             LegionSpy::log_requirement_projection(
-                unique_op_id, offset + idx, req.projection);
+                unique_op_id, offset + idx, req);
         }
       }
     }

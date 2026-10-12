@@ -685,7 +685,7 @@ namespace Legion {
           unique_op_id, 0 /*idx*/, requirement.privilege_fields);
       if (proj)
         LegionSpy::log_requirement_projection(
-            unique_op_id, 0 /*idx*/, requirement.projection);
+            unique_op_id, 0 /*idx*/, requirement);
     }
 
     //--------------------------------------------------------------------------
