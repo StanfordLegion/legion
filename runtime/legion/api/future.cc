@@ -1531,9 +1531,13 @@ namespace Legion {
         if ((finder != instances.end()) || (future_size == 0))
         {
           // If we do then we just trigger any events that we need to
+          // A zero-size future may hit this with no existing instance
+          // (finder == instances.end()), so there is no ready_event to read
           if (it.second.inst_ready.exists())
             Runtime::trigger_event_untraced(
-                it.second.inst_ready, finder->second.ready_event);
+                it.second.inst_ready, (finder != instances.end()) ?
+                                          finder->second.ready_event :
+                                          ApEvent::NO_AP_EVENT);
           // Delete the instance we had made since it can't have escaped
           // yet and therefore we can replace it with the new instance
           if (!it.second.instance->defer_deletion(ApEvent::NO_AP_EVENT))

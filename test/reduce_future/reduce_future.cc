@@ -362,12 +362,13 @@ void do_index_launch_reduce_c_test(Context ctx, Runtime *rt)
   rect_c.hi.x[0] = task_count - 1;
   legion_untyped_buffer_t global_arg_c = {0};
 
+  legion_argument_map_t arg_map_c = legion_argument_map_create();
   legion_index_launcher_t launcher_c =
     legion_index_launcher_create(
       TASK_MAKE_INTEGER,
       legion_domain_from_rect_1d(rect_c),
       global_arg_c,
-      legion_argument_map_create(),
+      arg_map_c,
       legion_predicate_true(),
       false,
       0,
@@ -386,6 +387,11 @@ void do_index_launch_reduce_c_test(Context ctx, Runtime *rt)
 
   printf("index_launch: %d\n", sum);
   assert(sum == expected_integer(task_count) + x);
+
+  legion_future_destroy(result);
+  legion_future_destroy(initial);
+  legion_index_launcher_destroy(launcher_c);
+  legion_argument_map_destroy(arg_map_c);
 }
 
 void do_index_launch_serdez_test(Context ctx, Runtime *rt)

@@ -519,6 +519,10 @@ namespace Legion {
           fill_view, version_info.get_valid_mask(), trace_info,
           collective_mapping, precondition, true_guard, false_guard,
           false /*add restriction*/, first_local);
+      // The analysis constructor took its own reference, so drop ours.
+      if ((collective_mapping != nullptr) &&
+          collective_mapping->remove_reference())
+        delete collective_mapping;
       analysis->add_reference();
       const RtEvent traversal_done = analysis->perform_traversal(
           RtEvent::NO_RT_EVENT, version_info, map_applied_conditions);
