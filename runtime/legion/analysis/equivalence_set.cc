@@ -10071,6 +10071,16 @@ namespace Legion {
               !unpack_tracing_references);
         }
         rez.dispatch(logical_owner_space);
+        // pack_updates serialized copies onto the wire, so the local
+        // tracing updates are ours to free, same as pack_state does
+        if (precondition_updates != nullptr)
+          delete precondition_updates;
+        if (anticondition_updates != nullptr)
+          delete anticondition_updates;
+        if (postcondition_updates != nullptr)
+          delete postcondition_updates;
+        if (dirty_updates != nullptr)
+          delete dirty_updates;
         applied_events.emplace_back(done_event);
         return;
       }
@@ -10217,6 +10227,7 @@ namespace Legion {
                it != dirty_updates->end(); it++)
             if (tracing_dirty_fields->insert(it->first, it->second))
               it->first->add_nested_expression_reference(did);
+          delete dirty_updates;
         }
       }
       while (!view_lamport_clocks.empty())

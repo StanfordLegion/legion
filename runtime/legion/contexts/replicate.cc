@@ -137,8 +137,8 @@ namespace Legion {
         minimize_repeats_collective->wait_all_reduce();
         delete minimize_repeats_collective;
       }
-      // The launch space nodes are owned by the context's created index
-      // spaces, only the cached entries themselves need freeing here.
+      // The launch space nodes are destroyed by end_task, only the cached
+      // entries themselves need freeing here.
       for (AttachLaunchSpace* space : index_attach_launch_spaces) delete space;
     }
 
@@ -7271,6 +7271,16 @@ namespace Legion {
         hasher.hash(metadatasize, "metadatasize");
         if (hasher.verify(__func__))
           break;
+      }
+      if (!index_attach_launch_spaces.empty())
+      {
+        // Each shard created its own attach launch space outside the
+        // collective path, so each shard must destroy its own here rather
+        // than leaving it to the owner shard's end-of-task leak report
+        for (const AttachLaunchSpace* space : index_attach_launch_spaces)
+          InnerContext::destroy_index_space(
+              space->launch_space->handle, false /*unordered*/,
+              true /*recurse*/, nullptr /*provenance*/);
       }
       InnerContext::end_task(
           res, res_size, owned, deferred_result_instance, callback_functor,
