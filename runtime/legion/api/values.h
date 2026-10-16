@@ -162,6 +162,10 @@ namespace Legion {
     typedef typename REDOP::RHS value_type;
     typedef typename REDOP::RHS& reference;
     typedef const typename REDOP::RHS& const_reference;
+  protected:
+    friend class UntypedDeferredValue;
+    // Wrap an existing deferred value without allocating a new one
+    explicit DeferredReduction(const DeferredValue<typename REDOP::RHS>& rhs);
   };
 
 }  // namespace Legion

@@ -493,7 +493,25 @@ namespace Legion {
           SizeBound<T>>::type::value;
     };
 
+    // Deferred values are handles, so the size of the future is the
+    // size of the value type and not the size of the handle
+    template<typename T>
+    struct ReturnSize<DeferredValue<T>> {
+      static constexpr size_t value = sizeof(T);
+    };
+
+    template<typename REDOP, bool EXCLUSIVE>
+    struct ReturnSize<DeferredReduction<REDOP, EXCLUSIVE>> {
+      static constexpr size_t value = sizeof(typename REDOP::RHS);
+    };
+
   };  // Serialization namespace
+
+  // Untyped deferred values have no static bound on their size
+  template<>
+  struct LegionSerialization::ReturnSize<UntypedDeferredValue> {
+    static constexpr size_t value = LEGION_MAX_RETURN_SIZE;
+  };
 
   // Specialization for Domain
   template<>

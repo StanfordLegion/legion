@@ -130,7 +130,16 @@ namespace Legion {
   template<typename REDOP, bool EXCLUSIVE>
   inline DeferredReduction<REDOP, EXCLUSIVE>::DeferredReduction(
       size_t align, bool escaping)
-    : DeferredValue<typename REDOP::RHS>(REDOP::identity, align, escaping)
+    : DeferredValue<typename REDOP::RHS>(
+          REDOP::identity, align, Memory::Z_COPY_MEM, escaping)
+  //--------------------------------------------------------------------------
+  { }
+
+  //--------------------------------------------------------------------------
+  template<typename REDOP, bool EXCLUSIVE>
+  inline DeferredReduction<REDOP, EXCLUSIVE>::DeferredReduction(
+      const DeferredValue<typename REDOP::RHS>& rhs)
+    : DeferredValue<typename REDOP::RHS>(rhs)
   //--------------------------------------------------------------------------
   { }
 
@@ -177,16 +186,9 @@ namespace Legion {
       void) const
   //--------------------------------------------------------------------------
   {
-    assert(sizeof(REDOP::RHS) == field_size());
-    DeferredReduction<typename REDOP::RHS, EXCLUSIVE> result;
-    result.instance = instance;
-    if (!Realm::AffineAccessor<typename REDOP::RHS, 1, coord_t>::is_compatible(
-            instance, 0))
-      UntypedDeferredValue::report_incompatible_accessor("AffineAccessor");
-    // We can make the accessor
-    result.accessor = Realm::AffineAccessor<typename REDOP::RHS, 1, coord_t>(
-        instance, 0 /*field id*/);
-    return result;
+    // The DeferredValue conversion checks the size and makes the accessor
+    const DeferredValue<typename REDOP::RHS> value = *this;
+    return DeferredReduction<REDOP, EXCLUSIVE>(value);
   }
 
   //--------------------------------------------------------------------------
