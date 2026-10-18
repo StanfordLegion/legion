@@ -64,6 +64,48 @@ CONSTANTS
   FlagVeto,            \* unpack mid-round parks a flag; every ready vote refuses
   CatchUp,             \* PENDING_GLOBAL applies its downgrade on a G-round
                        \* request (commit proof); old mode: any valid state
+  CollectiveBirth,     \* FIDELITY (2026-10-15, finding F23, the TopLevelContext
+                       \* leak): TRUE = the born-at-zero collective shape the
+                       \* impl can create -- every mapping member constructed
+                       \* independently under one static ID, live at zero
+                       \* references, owner included (no owner initial
+                       \* reference, no registration events). FALSE = the
+                       \* original Init, whose owner reference encoded the
+                       \* assumption that the owner sees at least one
+                       \* reference transition
+  RemoteCycleVisibility, \* F23 FIX half 1: a bare reference add on a
+                       \* non-owner arms the deferred restart flag, so the
+                       \* cycle's release-to-zero drains one consolidated
+                       \* restart to the owner through the existing
+                       \* machinery; without it a purely local cycle on a
+                       \* non-owner is invisible and the protocol never
+                       \* initiates
+  BareAddAtPending,    \* F23 BISECT: TRUE = a client OUTSIDE the covering
+                       \* contract -- an add at a PENDING replica with no
+                       \* cover anywhere in the system silently promotes it
+                       \* back to live; it can then break a consumed ready
+                       \* vote and a committed round downgrades a replica
+                       \* holding a live reference. This is a CLIENT BUG by
+                       \* the maintainer ruling (2026-10-17): every add must
+                       \* be covered by a counted or packed reference
+                       \* somewhere in the system, invisible to the protocol
+                       \* but the client's responsibility. The protocol does
+                       \* not pay to police it; the bisect documents what the
+                       \* violation costs
+  CoveredPromote,      \* F23 CANDIDATE RULING, REFUTED (2026-10-17): the
+                       \* shipped promote-at-pending guarded by "cover
+                       \* exists somewhere in the system" (a counted
+                       \* reference on any node, or a packed reference in
+                       \* flight). BisectF23Covered violates SuccNoLiveRefs
+                       \* in 13 states: a remote counted cover released
+                       \* AFTER the covered add is observed by the round
+                       \* AFTER the release, while the adder's consumed
+                       \* ready vote is observed from BEFORE the add -- a
+                       \* non-atomic snapshot no client-side ordering can
+                       \* close. Only same-node cover (F17, one gc_lock
+                       \* serializes vote and add) and in-flight packed
+                       \* cover (tallies + unpack veto) compose with the
+                       \* silent promote
   DenyCatchUp,         \* F22 FIX (2026-10-05): a deny is a commit proof under
                        \* AcquireContract (verified exhaustively 2026-09-01),
                        \* so the fixed pack path applies its own pending
@@ -165,6 +207,10 @@ ASSUME /\ OwnerSpace \in Nodes
        /\ RegRespOwnership \in BOOLEAN
        /\ PendingStampPack \in BOOLEAN
        /\ DenyCatchUp \in BOOLEAN
+       /\ CollectiveBirth \in BOOLEAN
+       /\ RemoteCycleVisibility \in BOOLEAN
+       /\ BareAddAtPending \in BOOLEAN
+       /\ CoveredPromote \in BOOLEAN
        /\ MaxRounds \in Nat /\ MaxSpawns \in Nat
 
 Max(a, b) == IF a >= b THEN a ELSE b
@@ -272,7 +318,8 @@ FailMsg(d, l)             == Mk("fail", [dst |-> d, lvl |-> l])
 (***************************************************************************)
 InitNode(n) ==
   [st    |-> IF n \in TreeNodes THEN "Valid" ELSE "Absent",
-   refs  |-> IF n = OwnerSpace THEN [x \in Lvls |-> IF x = "V" THEN 1 ELSE 0]
+   refs  |-> IF n = OwnerSpace /\ ~CollectiveBirth
+             THEN [x \in Lvls |-> IF x = "V" THEN 1 ELSE 0]
              ELSE ZeroL,
    sent  |-> ZeroL, recv |-> ZeroL, pins |-> ZeroL,
    reg   |-> (n \in TreeNodes),
@@ -394,15 +441,43 @@ Pack(n, m, l) ==
 \* refs-gated disjuncts below make the impl's literal guard explicit;
 \* they add no reachable behavior, certified by re-running the small
 \* matrix with them in place.
+\* The covering contract (maintainer ruling 2026-10-17): an add is legal
+\* only when a counted reference at the level exists on some node or a
+\* packed reference at the level is in flight. Invisible to the protocol
+\* (the cover can live anywhere); the client's responsibility.
+CoverElsewhere(n, l) ==
+  \/ \E m \in Nodes : node[m].refs[l] > 0
+  \/ \E m \in msgs : m.t = "ref" /\ m.lvl = l
+
 AcquireLocal(n, l) ==
   /\ budget.acqs < MaxAcqs
   /\ IF l = "G" THEN \/ node[n].st \in {"Valid", "PGlobal", "Global"}
                      \/ /\ node[n].refs["G"] > 0
                         /\ node[n].st \notin {"Absent", "Local"}
+                     \/ /\ node[n].st = "PLocal"
+                        /\ \/ BareAddAtPending
+                           \/ CoveredPromote /\ CoverElsewhere(n, "G")
      ELSE \/ node[n].st = "Valid"
           \/ /\ node[n].refs["V"] > 0
              /\ node[n].st \notin {"Absent", "Local"}
-  /\ node' = [node EXCEPT ![n].refs[l] = @ + 1]
+          \/ /\ node[n].st = "PGlobal"
+             /\ \/ BareAddAtPending
+                \/ CoveredPromote /\ CoverElsewhere(n, "V")
+  \* a bare add at a pending replica silently promotes it back to live
+  \* (the impl's covered promotion applied without cover); a bare add on
+  \* a non-owner arms the deferred restart flag so the cycle's release
+  \* drains one consolidated restart (the F23 visibility fix). Arming is
+  \* impl-faithful at the zero-crossing only: covered adds take the
+  \* lock-free fast path and cannot touch the flag; a flag cleared
+  \* mid-hold by a not-ready vote is subsumed by the ownership transfer
+  \* that vote forces, so liveness is preserved (verified).
+  /\ LET promote == node[n].st = PendOf(l)
+         arm     == RemoteCycleVisibility /\ node[n].own # n
+                    /\ node[n].refs[l] = 0
+     IN node' = [node EXCEPT ![n].refs[l] = @ + 1,
+                             ![n].st = IF promote THEN LiveOf(l) ELSE @,
+                             ![n].voted = IF promote THEN 0 ELSE @,
+                             ![n].rflag = @ \/ arm]
   /\ budget' = [budget EXCEPT !.acqs = @ + 1]
   /\ UNCHANGED <<instSet, msgs>>
 
@@ -1234,6 +1309,16 @@ SuccessApplyAssert ==
       \/ node[m.dst].st \in {LiveOf(m.lvl), PendOf(m.lvl), "Absent"}
       \/ BelowLevel(node[m.dst].st, m.lvl)
 
+(* Mirror of perform_downgrade's gc_references == 0 assert: a success   *)
+(* only exists after its round committed, by which point every covered  *)
+(* add has quiesced, so a replica still at or pending the success's     *)
+(* level holds no references at that level. A violation is an uncovered *)
+(* add breaking a consumed ready vote (finding F23).                    *)
+SuccNoLiveRefs ==
+  \A m \in msgs :
+    (m.t = "succ" /\ node[m.dst].st \in {LiveOf(m.lvl), PendOf(m.lvl)})
+      => node[m.dst].refs[m.lvl] = 0
+
 (* F19 acquire contract (ruling 2026-08-31): an acquire may fail only if *)
 (* the object actually committed its downgrade at the requested level.   *)
 (* Stated on the wire: while a deny for level l is in flight, the        *)
@@ -1280,5 +1365,15 @@ BudgetQuiesced ==
 EventualCollection ==
   <>[]((\A n \in Nodes : node[n].st = "Absent")
        \/ (BoundedLiveness /\ BudgetQuiesced))
+
+(* The F23 client contract as an environment assumption: every          *)
+(* collectable sees at least one reference add on some node (releases   *)
+(* are already fairness-driven, DropRef being in ProgressNext).         *)
+(* Collection is demanded only on behaviors where the contract holds;   *)
+(* a born-at-zero object nobody ever touches is outside the contract,   *)
+(* so stuttering at Init is not a counterexample.                       *)
+EventualCollectionContract ==
+  (<>(\E n \in Nodes, l \in Lvls : node[n].refs[l] > 0))
+    => EventualCollection
 
 =============================================================================

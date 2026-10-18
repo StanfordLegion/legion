@@ -1380,3 +1380,186 @@ BATCH 3 ADJUDICATION (2026-10-07) -- the legacy-bisect question closes:
 STATUS: every item from the 2026-10-05 audit and divergence list is now
 closed, ruled, or corrected. The archive (spec, verdicts, audit,
 justifications) rests entirely on the impl-faithful model.
+
+F23 (2026-10-15, research_plans/toplevel_context_leak.md, the
+TopLevelContext shutdown leak): BORN-AT-ZERO COLLECTIVE OBJECTS ARE
+INVISIBLE TO THE PROTOCOL. Third fidelity-gap category: an INITIAL
+CONDITION the model over-constrained -- InitNode's owner reference
+encoded the assumption that the owner sees at least one reference
+transition; collective statics (TopLevelContext, potentially
+eq-set-style objects) violate it. Constants: CollectiveBirth (the born-
+at-zero shape), RemoteCycleVisibility (fix half 1: a bare add on a non-
+owner arms the deferred restart flag; the release drains one
+consolidated restart through existing machinery), BareAddAtPending
+(impl as shipped: adds at PENDING silently promote -- sound only under
+the F17 covered-add discipline). New property
+EventualCollectionContract encodes the maintainer's client contract
+(at least one add/remove cycle on SOME node; releases already
+fairness-driven via DropRef in ProgressNext) as the antecedent --
+collection is not demanded of objects outside the contract.
+CONFIRMED by the maintainer 2026-10-17: at least one reference must
+be added and removed on some node of every distributed collectable;
+objects never referenced anywhere are outside the protocol's
+collection obligation by design. New
+invariant SuccNoLiveRefs mirrors perform_downgrade's
+gc_references == 0 assert (certified on the base model).
+Verdicts (local, MaxRounds 8 for liveness):
+- BisectF23Leak (visibility OFF): EventualCollectionContract VIOLATED,
+  5-state trace + stutter: non-owner acquires and releases, owner
+  lastR = 0 (no round ever), all live at zero refs forever. THE LEAK.
+- BisectF23Race (visibility ON, BareAddAtPending ON): SuccNoLiveRefs
+  VIOLATED -- an uncovered add breaks a consumed ready vote; a
+  committed round's success finds a live reference (fix half 2
+  required: uncovered adds at PENDING go through the acquire protocol,
+  the F22 doctrine applied to references).
+- F23FixedLive / F23FixedDegen (both fixes): PASS.
+- Base regression (all toggles FALSE): PASS unchanged.
+Method notes: first leak-bisect violation was partly an Init-stutter
+artifact (born-at-zero Init has no fairness-forced action) -- cured by
+the contract property, not by forcing client fairness; MaxRounds 3 was
+too tight for the restart->transfer->round chain (budget stutter).
+Deep verification (sapling batch 4, jobs 85047-85051, adjudicated
+2026-10-17): zero violations. F23DeepFlat PASS EXHAUSTIVE (56.7M
+distinct, depth 54); F23DeepTree / F23DeepTreeMid bounded-clean at 24h
+(3.17B / 3.39B distinct, SuccNoLiveRefs + full safety set held
+throughout); F23DeepLive PASS (EventualCollectionContract holds);
+F23DeepAcq PASS EXHAUSTIVE (2.12M distinct, AcquireContract +
+AcqResolved + UpdsDrain). The two-piece fix is verified at campaign
+scope; implementation may proceed.
+IMPLEMENTATION (2026-10-17, kernel/garbage_collection.{h,cc}, branch
+fixleaks): both pieces land in the add choke points. (1) arm-at-add:
+every locked add path (the release-build slow paths, both DEBUG_GC
+internals per level, the acquire direct-add branches, and the new
+grant-record functions) arms pending_downgrade_restart when the add is
+bare (count was zero) on a non-owner replica; the existing can_delete
+drain sends the consolidated restart. (2) acquire-at-pending: the
+silent covered-promotion at PENDING_LOCAL (gc) / PENDING_GLOBAL
+(valid) is gone -- adds that find the pending state route through
+acquire_global / acquire_valid (deny aborts: a counted add on a
+committed object is a caller-contract violation). The acquire response
+handlers get dedicated record_acquired_*_reference functions (grant
+application is now the ONLY non-transfer path that rolls a pending
+vote back). Also fixed in passing: the DEBUG_GC declaration of
+acquire_global_remote was never updated for the F22 lamport-clock
+parameter, so LEGION_DEBUG_GC builds have not compiled since F22
+merged. Build + legion_cxx suite clean.
+ARMING REFINEMENT (guard re-audit): the impl can only arm at the
+zero-crossing add -- covered adds take the lock-free inline fast path
+and cannot touch the flag. Spec made impl-faithful: AcquireLocal's arm
+now requires refs[l] = 0. Soundness of the narrower arm: a flag
+cleared mid-hold happens only at a not-ready vote, and every such vote
+forces an ownership transfer onto the not-ready voter, which re-roots
+retry responsibility at a holder. Local re-verification on the refined
+spec, all as expected: BisectF23Leak still VIOLATED (14,352 distinct),
+BisectF23Race still SuccNoLiveRefs VIOLATED, F23FixedDegen (65,454) /
+F23FixedLive (43,313) / F23FixedAcq (27,671) / F23F22Cross (27,671)
+all PASS, DowngradeDegen base PASS (arm is gated by
+RemoteCycleVisibility, so FALSE-default configs are unchanged by
+construction). The batch-4 deep verdicts certified the arm-everywhere
+variant; a rerun of the five deep configs on the refined spec is
+staged as sapling batch 5.
+COVERING-CONTRACT RULING CHECK (2026-10-17, maintainer pushback on fix
+half 2): Mike's position -- an add at a pending replica is a client
+bug unless the client holds another counted or packed reference
+somewhere in the system; under that contract the silent promote should
+be safe and the acquire chase is paying to police client violations.
+Modeled as constant CoveredPromote: AcquireLocal may fire at a pending
+replica when CoverElsewhere holds (a counted reference at the level on
+ANY node, or a packed reference at the level in flight), evaluated
+atomically at the instant of the add. REFUTED: BisectF23Covered
+violates SuccNoLiveRefs in 13 states. Trace: owner n0 cycles and packs
+a counted V-reference to n2 (the cover); n0's release starts a V-round;
+n1 ready-votes at zero and goes pending; n1's bare add fires WITH n2's
+live cover and silently promotes (its armed restart flag is useless --
+its vote is already consumed and the round never re-polls it); n2
+releases strictly AFTER the covered add, then ready-votes; tallies
+balance (the packed reference was long since received); commit lands
+on n1 live at VALID with a reference. The round observes the cover
+node after the release and the adder before the add -- a non-atomic
+snapshot that no client-side ordering can close, so
+cover-on-a-different-node is unsound as a contract under the silent
+promote (there is no release point the cover holder can pick, because
+clients cannot observe rounds). Same-node cover remains sound (F17:
+one gc_lock serializes the vote and the covered add) and in-flight
+packed cover remains sound (tallies block the commit until the unpack,
+whose veto machinery then protects the window). Open ruling for Mike:
+(1) tighten the contract to same-node-or-packed-to-self cover -- zero
+protocol overhead, promote-at-pending restored as shipped; or (2) keep
+acquire-at-pending (the staged implementation), overhead confined to
+the pending window. The F23Fixed*/F23Deep* configs stay at
+CoveredPromote FALSE (acquire semantics) pending the ruling; note the
+F23Fixed* configs lack the acquire budget (MaxAcqs/MaxPacks) to
+express this trace, so their PASS under CoveredPromote TRUE in the
+exploratory run was budget-limited, not a clean verdict --
+BisectF23Covered (MaxAcqs 2, MaxPacks 1) is the informative config.
+RULED 2026-10-17: option (2), acquire-at-pending, chosen by the
+maintainer -- blind adds covered only by a reference on a different
+node must be supported, so the pending window pays the acquire chase.
+Client obligation under the ruling: the cover must stay live until the
+add call returns (this is what makes the internal acquire infallible
+and the abort unreachable). The staged implementation already encodes
+option (2); all verification configs stay at CoveredPromote FALSE,
+which is the ruled semantics. CoveredPromote remains in the spec as
+the documented refuted alternative.
+
+F24 CANDIDATE (2026-10-18, CI triage of MR 2116 pipeline 2959791821,
+commit 38c589e6): SHUTDOWN-PHASE PROTOCOL TRAFFIC. All 9 failed jobs
+are one signature: SIGSEGV on node 0 inside
+Runtime::find_messenger(unsigned int) called from
+MessageHeader::handle (the receive path), crashing in the Realm
+ProcessorQuery of the create-new-messenger branch. Failing tests:
+auto_tracing (legion_cxx, 2 nodes, all 5 legion jobs incl. CUDA) and
+examples/pennant.rg (all 4 regent jobs: debug, release, spy, prof).
+Deterministic across gasnet1/gasnetex/ucx, debug/release, cpu/gpu.
+Mechanism (hypothesis, consistent with all evidence): the F23 fix
+makes born-at-zero collective objects emit downgrade traffic when
+their references drain -- which for TopLevelContext-class objects
+happens during runtime teardown. The Runtime destructor deletes all
+message managers ("Make sure we don't send anymore messages",
+runtime.cc ~590); a DowngradeRestart (or round message) arriving at
+the owner (node 0) after that finds message_managers[sender] null,
+walks the create path, and queries the Realm machine mid-teardown ->
+segfault. Pre-fix these messages never existed (that WAS the leak),
+so the shutdown quiescence algorithm has never had to account for
+them. NOT a protocol-logic bug: the model has no shutdown phase; this
+is a fidelity gap between the model's eternally-available network and
+the real runtime's dismantled one. Triage only -- no fix yet.
+
+F24 CONFIRMED (2026-10-18, pipeline 2959931716, commit 1aaa8121 with
+debug tripwires): every failing job logs the same sequence. Node 1,
+inside its own finalize_runtime/~Runtime teardown, logs
+"POST-SHUTDOWN GC SEND: ... downgrade restart for distributed
+collectable 13xxxxxxxxxxxxxx (collectable kind 19)" -- kind 19 =
+CONSTRAINT_SET_DC, i.e. LayoutConstraints objects -- followed by
+"POST-SHUTDOWN SEND: Distributed Collectable Downgrade Restart
+Message (kind 129) to node 0" and "POST-SHUTDOWN MESSENGER" on both
+nodes. Node 0 then segfaults in find_messenger's ProcessorQuery, the
+original signature. Observed DIDs: 1300000000000022,
+1300000000000048, 13000000000000fa, 13000000000000fe,
+1300000000000104 (multiple per run in pennant). No other collectable
+kind appears; TopLevelContext is NOT the sender (its traffic is
+counted pre-commit, as previously verified). Mechanism now concrete:
+during the run a zero-crossing add on non-owner node 1 arms the F23
+pending_downgrade_restart flag on a LayoutConstraints collectable;
+the flag detonates when ~Runtime drops the runtime's own
+layout-constraint references (remove_base_resource_ref, runtime.cc
+~652) -- after shutdown commit, so the DowngradeRestart to downgrade
+owner node 0 escapes quiescence counting and arrives after node 0
+deleted its message managers.
+
+F24 RULED (Mike, 2026-10-18): option 1 -- finalize layout constraints
+as part of shutdown like other distributed collectable kinds. Fix:
+prepare_runtime_shutdown now drains the ENTIRE layout_constraints_table
+on every node (previously it only dropped the owner's APPLICATION_REF
+and left each node's RUNTIME_REF table resource reference to the
+Runtime destructor). The table resource reference was the last local
+reference on the failing node, so its removal was the can_delete call
+that detonated the armed pending_downgrade_restart; moving the drain
+into prepare_runtime_shutdown (which runs at the first CHECK_SHUTDOWN
+phase, before confirmation) puts that traffic inside the quiescence
+counting. The destructor's drain loops (one was a duplicated dead
+copy, likely a merge artifact) are replaced by an assertion that the
+table is empty, so any registration after the drain fails loudly.
+Rejected: option 2 (suppress post-commit restarts) and option 3
+(harden late receive). Debug tripwires still in tree; remove before
+squash-merge.

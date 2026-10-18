@@ -274,6 +274,17 @@ namespace Legion {
       friend class DistributedDowngradeUpdate;
       friend class DistributedDowngradeRestart;
       friend class DistributedRegistrationResponse;
+    protected:
+      // TODO: debug tripwire to be removed before merging: report any
+      // downgrade protocol send that happens after finalize_runtime
+      // began and therefore escaped the shutdown quiescence accounting
+      static void report_post_shutdown_send(
+          const char* message, DistributedID did, AddressSpaceID target);
+    private:
+      // Apply a reference granted by the acquire protocol: the counted
+      // reference packed by the downgrade owner rolls back any ready
+      // vote this replica cast in the round the acquire raced
+      void record_acquired_global_reference(int cnt);
 #ifndef LEGION_DEBUG_GC
     private:
       void add_gc_reference(int cnt);
@@ -287,7 +298,6 @@ namespace Legion {
       bool remove_resource_reference(int cnt);
 #else
     private:
-      void add_gc_reference(int cnt);
       void add_base_gc_ref_internal(ReferenceSource source, int cnt);
       void add_nested_gc_ref_internal(DistributedID source, int cnt);
       bool remove_base_gc_ref_internal(ReferenceSource source, int cnt);
@@ -295,7 +305,8 @@ namespace Legion {
       template<typename T>
       bool acquire_global(int cnt, T source, std::map<T, int>& gc_references);
       bool acquire_global_remote(
-          AddressSpaceID& forward, int count, AddressSpaceID source);
+          AddressSpaceID& forward, int count, AddressSpaceID source,
+          LamportClock& lamport_clock);
     public:
       void add_base_resource_ref_internal(ReferenceSource source, int cnt);
       void add_nested_resource_ref_internal(DistributedID source, int cnt);
@@ -486,6 +497,11 @@ namespace Legion {
           RtUserEvent ready);
       friend class DistributedValidAcquireRequest;
       friend class DistributedValidAcquireResponse;
+    private:
+      // Apply a reference granted by the acquire protocol: the counted
+      // reference packed by the downgrade owner rolls back any ready
+      // vote this replica cast in the round the acquire raced
+      void record_acquired_valid_reference(int cnt);
 #ifndef LEGION_DEBUG_GC
     private:
       void add_valid_reference(int cnt);
@@ -496,7 +512,6 @@ namespace Legion {
           LamportClock& lamport_clock);
 #else
     public:
-      void add_valid_reference(int cnt);
       void add_base_valid_ref_internal(ReferenceSource source, int cnt);
       void add_nested_valid_ref_internal(DistributedID source, int cnt);
       bool remove_base_valid_ref_internal(ReferenceSource source, int cnt);

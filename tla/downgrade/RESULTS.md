@@ -259,3 +259,27 @@ bounded-clean tree/big-budget safety.
 | 80113 | ProbeRequesterAcq | PASS EXHAUSTIVE, 82.5M gen / 18,384,694 distinct | re-certified; NOTE: identical distinct-state count to hybrid -- at the impl-faithful setting the two acquire designs converge to the same reachable space, confirming their differences lived entirely in the retracted duplicate-carrier behaviors |
 Zero unexpected violations. The impl-faithful archive is now fully
 green where it should be and violating where it should be.
+
+## Sapling batch 4 (F23 born-at-zero collective shape, both fixes --
+## RemoteCycleVisibility + acquire-at-pending -- on the audited spec),
+## jobs 85047-85051, adjudicated 2026-10-17
+| Job | Config | Verdict |
+|---|---|---|
+| 85047 | F23DeepFlat (DowngradeNew bounds + CollectiveBirth + SuccNoLiveRefs) | PASS EXHAUSTIVE, 249,693,648 gen / 56,703,792 distinct, depth 54, 26 min |
+| 85048 | F23DeepTree (TreeSmoke bounds, 4 nodes / 3 tree) | bounded-clean at 24h: 13.81B gen / 3.17B distinct, depth 33 reached |
+| 85049 | F23DeepTreeMid (5 nodes / 3 tree) | bounded-clean at 24h: 14.94B gen / 3.39B distinct, depth 28 reached |
+| 85050 | F23DeepLive (EventualCollectionContract) | PASS EXHAUSTIVE, 83,236 gen / 27,671 distinct |
+| 85051 | F23DeepAcq (AcquireContract + AcqResolved + UpdsDrain) | PASS EXHAUSTIVE, 8,176,178 gen / 2,123,490 distinct, depth 54 |
+Zero violations. Notes: F23DeepLive shares its CONSTANTS block with
+F23FixedAcq, hence the identical 27,671 distinct states -- same
+reachable space, different properties. The tree jobs held
+SuccNoLiveRefs and the full safety set across 3B+ distinct states each.
+The F23 two-piece fix (a non-owner bare add arms the deferred restart;
+an uncovered add at PENDING takes the acquire protocol) is verified at
+the campaign's full scope; implementation may proceed.
+POST-BATCH NOTE (2026-10-17): the guard re-audit during implementation
+refined AcquireLocal's arm to the impl-faithful zero-crossing form
+(refs = 0); batch 4 certified the arm-everywhere variant. The local
+F23 matrix re-verified on the refined spec (see FINDINGS F23); a deep
+rerun of the five configs on the refined spec is staged as batch 5
+(sapling/submit_f23b.sh), awaiting submission.

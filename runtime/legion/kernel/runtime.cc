@@ -417,7 +417,8 @@ namespace Legion {
                                   legion_collective_radix, address_space,
                                   total_address_spaces) :
                               nullptr),
-        prepared_for_shutdown(false), total_outstanding_tasks(0),
+        shutdown_committed(false), prepared_for_shutdown(false),
+        total_outstanding_tasks(0),
         outstanding_top_level_tasks(initialize_outstanding_top_level_tasks(
             address_space, total_address_spaces, legion_collective_radix)),
         local_procs(locals), local_utils(local_utilities),
@@ -648,25 +649,10 @@ namespace Legion {
         delete variant;
       }
       variant_table.clear();
-      // Skip this if we are in separate runtime mode
-      while (!layout_constraints_table.empty())
-      {
-        std::map<LayoutConstraintID, LayoutConstraints*>::iterator next_it =
-            layout_constraints_table.begin();
-        LayoutConstraints* next = next_it->second;
-        layout_constraints_table.erase(next_it);
-        if (next->remove_base_resource_ref(RUNTIME_REF))
-          delete (next);
-      }
-      while (!layout_constraints_table.empty())
-      {
-        std::map<LayoutConstraintID, LayoutConstraints*>::iterator next_it =
-            layout_constraints_table.begin();
-        LayoutConstraints* next = next_it->second;
-        layout_constraints_table.erase(next_it);
-        if (next->remove_base_resource_ref(RUNTIME_REF))
-          delete (next);
-      }
+      // The layout constraints were all drained in prepare_runtime_shutdown
+      // so their downgrade traffic was counted by the shutdown algorithm;
+      // a survivor here was registered after that drain which is an error
+      legion_assert(layout_constraints_table.empty());
       // We can also delete all of our reduction operators
       ReductionOpTable& redop_table = get_reduction_table(true /*safe*/);
       while (!redop_table.empty())
@@ -1525,6 +1511,10 @@ namespace Legion {
         std::vector<Realm::Event>& shutdown_preconditions)
     //--------------------------------------------------------------------------
     {
+      // TODO: debug tripwire to be removed before merging: everything
+      // from here on runs after the quiescence decision, so any Legion
+      // message sent after this point is a shutdown hazard
+      shutdown_committed.store(true);
       // We send messages to the next address spaces up the
       // tree from us to do the shutdown
       Realm::ProfilingRequestSet empty_requests;
@@ -4246,6 +4236,14 @@ namespace Legion {
       MessageManager* result = message_managers[sid].load();
       if (result != nullptr)
         return result;
+      // TODO: debug tripwire to be removed before merging: creating a
+      // messenger after finalize_runtime means a message escaped the
+      // shutdown quiescence accounting (likely crashing shortly after)
+      if (shutdown_committed.load())
+        log_shutdown.error(
+            "POST-SHUTDOWN MESSENGER: node %d creating a messenger for "
+            "node %d after finalize_runtime began",
+            address_space, sid);
       // If we made it here, then we don't have a message manager yet
       // re-take the lock and re-check to see if we don't have a manager
       // If we still don't then we need to make one
@@ -6782,19 +6780,24 @@ namespace Legion {
       for (const std::pair<const ProjectionID, ProjectionFunction*>& proj_pair :
            projection_functions)
         proj_pair.second->prepare_for_shutdown();
-      std::vector<LayoutConstraints*> to_remove;
+      // Drain the layout constraints here rather than in the destructor:
+      // their final reference removals can emit downgrade protocol messages
+      // which must be sent while the shutdown algorithm can still count them
+      std::map<LayoutConstraintID, LayoutConstraints*> constraints_to_remove;
       {
-        AutoLock l_lock(layout_constraints_lock, false /*exclusive*/);
-        for (const std::pair<const LayoutConstraintID, LayoutConstraints*>& it :
-             layout_constraints_table)
-          if (it.second->is_owner() && !it.second->internal)
-            to_remove.emplace_back(it.second);
+        AutoLock l_lock(layout_constraints_lock);
+        constraints_to_remove.swap(layout_constraints_table);
       }
-      if (!to_remove.empty())
+      for (std::pair<const LayoutConstraintID, LayoutConstraints*>& it :
+           constraints_to_remove)
       {
-        for (LayoutConstraints* constraints : to_remove)
-          if (constraints->remove_base_gc_ref(APPLICATION_REF))
-            delete constraints;
+        if (it.second->is_owner() && !it.second->internal &&
+            it.second->remove_base_gc_ref(APPLICATION_REF))
+          // Unreachable: the resource reference we remove below is still
+          // held here so the application reference cannot be the last one
+          std::abort();
+        if (it.second->remove_base_resource_ref(RUNTIME_REF))
+          delete it.second;
       }
       if (!redop_fill_views.empty())
       {
