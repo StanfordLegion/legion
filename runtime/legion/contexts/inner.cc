@@ -1050,21 +1050,22 @@ namespace Legion {
             rez.serialize(it->first);
             rez.serialize(it->second);
           }
-          // We only need to send the creation sets along the path to
-          // creation_target_space
+          // Send the creation nodes to every child since each target
+          // records them as subscriptions, but only the path to the
+          // creation_target_space needs the creation sources
+          rez.serialize<size_t>(to_create.size());
+          for (op::FieldMaskMap<EqKDTree>::const_iterator it =
+                   to_create.begin();
+               it != to_create.end(); it++)
+          {
+            legion_assert(
+                creation_rects.find(it->first) != creation_rects.end());
+            rez.serialize(it->first);
+            rez.serialize(it->second);
+            rez.serialize(creation_rects[it->first]);
+          }
           if (cit == creation_child)
           {
-            rez.serialize<size_t>(to_create.size());
-            for (op::FieldMaskMap<EqKDTree>::const_iterator it =
-                     to_create.begin();
-                 it != to_create.end(); it++)
-            {
-              legion_assert(
-                  creation_rects.find(it->first) != creation_rects.end());
-              rez.serialize(it->first);
-              rez.serialize(it->second);
-              rez.serialize(creation_rects[it->first]);
-            }
             rez.serialize<size_t>(creation_srcs.size());
             for (op::map<EquivalenceSet*, op::map<Domain, FieldMask>>::
                      const_iterator sit = creation_srcs.begin();
@@ -1085,10 +1086,7 @@ namespace Legion {
             }
           }
           else
-          {
             rez.serialize<size_t>(0);
-            rez.serialize<size_t>(0);
-          }
           rez.serialize(expected_responses);
           rez.serialize(ready_event);
         }
@@ -1285,22 +1283,23 @@ namespace Legion {
             rez.serialize(it->first);
             rez.serialize(it->second);
           }
-          // We only need to send the creation sets along the path to
-          // creation_target_space
+          // Send the creation nodes to every child since each target
+          // records them as subscriptions, but only the path to the
+          // creation_target_space needs the creation sources
+          rez.serialize<size_t>(to_create.size());
+          for (op::FieldMaskMap<EqKDTree>::const_iterator it =
+                   to_create.begin();
+               it != to_create.end(); it++)
+          {
+            legion_assert(
+                creation_rects.find(it->first) != creation_rects.end());
+            rez.serialize(it->first);
+            rez.serialize(it->second);
+            rez.serialize(creation_rects[it->first]);
+          }
           if (cit == creation_child)
           {
             legion_assert(creation_srcs.empty());
-            rez.serialize<size_t>(to_create.size());
-            for (op::FieldMaskMap<EqKDTree>::const_iterator it =
-                     to_create.begin();
-                 it != to_create.end(); it++)
-            {
-              legion_assert(
-                  creation_rects.find(it->first) != creation_rects.end());
-              rez.serialize(it->first);
-              rez.serialize(it->second);
-              rez.serialize(creation_rects[it->first]);
-            }
             rez.serialize<size_t>(temporary_srcs.size());
             for (local::map<DistributedID, local::map<Domain, FieldMask>>::
                      const_iterator sit = temporary_srcs.begin();
@@ -1321,10 +1320,7 @@ namespace Legion {
             }
           }
           else
-          {
             rez.serialize<size_t>(0);
-            rez.serialize<size_t>(0);
-          }
           rez.serialize(expected_responses);
           rez.serialize(child_event);
         }

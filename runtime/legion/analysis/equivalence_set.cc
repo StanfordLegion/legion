@@ -10492,18 +10492,13 @@ namespace Legion {
       // If there are multiple targets then we only want to perform any
       // creations on the first target and then we'll broadcast the results
       // out to any other targets when we create the equivalence sets
-      if (!to_create.empty() &&
-          (runtime->address_space != creation_target_space))
-      {
-        to_create.clear();
-        creation_rects.clear();
-        creation_srcs.clear();
-      }
+      const bool perform_creations =
+          (runtime->address_space == creation_target_space);
       op::map<AddressSpaceID, op::FieldMaskMap<EqKDTree>> create_now;
       op::map<Domain, FieldMask> create_now_rectangles;
       op::map<EquivalenceSet*, op::map<Domain, FieldMask>> create_now_sources;
       // If we have just one response, we can just move things over
-      if ((total_responses == 1) && !to_create.empty())
+      if (perform_creations && (total_responses == 1) && !to_create.empty())
       {
         for (const std::pair<EqKDTree* const, Domain>& it : creation_rects)
         {
@@ -10570,10 +10565,21 @@ namespace Legion {
         if (!new_subscriptions.empty())
           record_subscriptions(source, new_subscriptions);
         if (!to_create.empty())
+        {
           // Even though we're going to make these equivalence sets, we'll
           // still effectively be recorded as subscribers of these nodes
           // once we're done with the creation
           record_subscriptions(source, to_create);
+          // The nodes hold a reference for every target, so every target
+          // records them as subscriptions, while only the creation target
+          // keeps them to perform the creations
+          if (!perform_creations)
+          {
+            to_create.clear();
+            creation_rects.clear();
+            creation_srcs.clear();
+          }
+        }
         if (!create_now.empty())
           // Also handle the case where we already swapped to_create into
           // the create_now data structure

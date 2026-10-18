@@ -180,6 +180,22 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
+    /*static*/ void DistributedCollectable::report_post_shutdown_send(
+        const char* message, DistributedID did, AddressSpaceID target)
+    //--------------------------------------------------------------------------
+    {
+      // TODO: debug tripwire to be removed before merging
+      if (!runtime->shutdown_committed.load())
+        return;
+      log_shutdown.error(
+          "POST-SHUTDOWN GC SEND: node %d sending %s for distributed "
+          "collectable %llx (collectable kind %d) to node %d after "
+          "finalize_runtime began",
+          runtime->address_space, message, did,
+          (int)LEGION_DISTRIBUTED_HELP_DECODE(did), target);
+    }
+
+    //--------------------------------------------------------------------------
     template<bool NEED_LOCK>
     bool DistributedCollectable::is_global(void) const
     //--------------------------------------------------------------------------
@@ -202,23 +218,37 @@ namespace Legion {
     template bool DistributedCollectable::is_global<true>(void) const;
     template bool DistributedCollectable::is_global<false>(void) const;
 
+#ifndef LEGION_DEBUG_GC
     //--------------------------------------------------------------------------
     void DistributedCollectable::add_gc_reference(int cnt)
     //--------------------------------------------------------------------------
     {
-      AutoLock gc(gc_lock);
-      legion_assert(is_global<false /*need lock*/>());
-      // Promote the current state back up if we had a pending downgrade
-      if (current_state == PENDING_LOCAL_REF_STATE)
-        current_state = GLOBAL_REF_STATE;
-#ifdef LEGION_DEBUG_GC
-      gc_references += cnt;
-#else
-      gc_references.fetch_add(cnt);
-#endif
+      {
+        AutoLock gc(gc_lock);
+        legion_assert(is_global<false /*need lock*/>());
+        if (current_state != PENDING_LOCAL_REF_STATE)
+        {
+          // A bare first reference on a replica that is not the downgrade
+          // owner is invisible to the owner, so arm the deferred restart:
+          // the removal that returns us to zero then sends one
+          // consolidated DowngradeRestart and collection can proceed
+          if ((gc_references.load() == 0) && (downgrade_owner != local_space))
+            pending_downgrade_restart = true;
+          gc_references.fetch_add(cnt);
+          return;
+        }
+      }
+      // This replica already cast a ready vote in a downgrade round, so a
+      // bare add here could silently resurrect counts the round's tallies
+      // have consumed. Acquire through the downgrade owner instead: a
+      // grant packs a counted reference the round observes, and a denial
+      // proves the collection committed, which the caller contract (a
+      // covering reference or the guaranteed first client reference on a
+      // live object) makes impossible
+      if (!acquire_global(cnt))
+        std::abort();
     }
 
-#ifndef LEGION_DEBUG_GC
     //--------------------------------------------------------------------------
     bool DistributedCollectable::remove_gc_reference(int cnt)
     //--------------------------------------------------------------------------
@@ -296,6 +326,11 @@ namespace Legion {
               legion_assert(
                   (current_state != PENDING_GLOBAL_REF_STATE) ||
                   (downgrade_owner != local_space));
+              // This is a bare first reference (the covered fast path
+              // returned above), so on a non-owner replica arm the
+              // deferred restart to keep its release owner-visible
+              if (downgrade_owner != local_space)
+                pending_downgrade_restart = true;
 #ifdef LEGION_DEBUG_GC
               gc_references += cnt;
               typename std::map<T, int>::iterator finder =
@@ -375,6 +410,27 @@ namespace Legion {
     template bool DistributedCollectable::acquire_global<DistributedID>(
         int, DistributedID, std::map<DistributedID, int>&);
 #endif
+
+    //--------------------------------------------------------------------------
+    void DistributedCollectable::record_acquired_global_reference(int cnt)
+    //--------------------------------------------------------------------------
+    {
+      AutoLock gc(gc_lock);
+      legion_assert(is_global<false /*need lock*/>());
+      // The counted reference packed by the downgrade owner rolls back
+      // any ready vote this replica cast in the round the acquire raced
+      if (current_state == PENDING_LOCAL_REF_STATE)
+        current_state = GLOBAL_REF_STATE;
+      // A bare first reference on a non-owner replica arms the deferred
+      // restart so its release is owner-visible
+      if ((gc_references == 0) && (downgrade_owner != local_space))
+        pending_downgrade_restart = true;
+#ifdef LEGION_DEBUG_GC
+      gc_references += cnt;
+#else
+      gc_references.fetch_add(cnt);
+#endif
+    }
 
     //--------------------------------------------------------------------------
     bool DistributedCollectable::acquire_global_remote(
@@ -530,8 +586,9 @@ namespace Legion {
 
       DistributedCollectable* local =
           runtime->find_distributed_collectable(did);
-      // Just add the valid reference for now
-      local->add_gc_reference(count);
+      // Apply the granted reference (this may roll back a pending vote,
+      // which only the acquire grant is allowed to do)
+      local->record_acquired_global_reference(count);
       // Unpack the global reference added by acquire_global_remote
       local->unpack_global_ref(derez);
       result->store(true);
@@ -544,18 +601,30 @@ namespace Legion {
         ReferenceSource source, int cnt)
     //--------------------------------------------------------------------------
     {
-      AutoLock gc(gc_lock);
-      legion_assert(is_global<false /*need lock*/>());
-      // Promote the current state back up if we had a pending downgrade
-      if (current_state == PENDING_LOCAL_REF_STATE)
-        current_state = GLOBAL_REF_STATE;
-      gc_references += cnt;
-      std::map<ReferenceSource, int>::iterator finder =
-          detailed_base_gc_references.find(source);
-      if (finder == detailed_base_gc_references.end())
-        detailed_base_gc_references[source] = cnt;
-      else
-        finder->second += cnt;
+      {
+        AutoLock gc(gc_lock);
+        legion_assert(is_global<false /*need lock*/>());
+        if (current_state != PENDING_LOCAL_REF_STATE)
+        {
+          // A bare first reference on a non-owner replica arms the
+          // deferred restart so its release is owner-visible
+          if ((gc_references == 0) && (downgrade_owner != local_space))
+            pending_downgrade_restart = true;
+          gc_references += cnt;
+          std::map<ReferenceSource, int>::iterator finder =
+              detailed_base_gc_references.find(source);
+          if (finder == detailed_base_gc_references.end())
+            detailed_base_gc_references[source] = cnt;
+          else
+            finder->second += cnt;
+          return;
+        }
+      }
+      // This replica already cast a ready vote in a downgrade round, so
+      // the add must acquire through the downgrade owner; a denial is
+      // impossible under the caller contract (see add_gc_reference)
+      if (!acquire_global(cnt, source, detailed_base_gc_references))
+        std::abort();
     }
 
     //--------------------------------------------------------------------------
@@ -563,18 +632,30 @@ namespace Legion {
         DistributedID source, int cnt)
     //--------------------------------------------------------------------------
     {
-      AutoLock gc(gc_lock);
-      legion_assert(is_global<false /*need lock*/>());
-      // Promote the current state back up if we had a pending downgrade
-      if (current_state == PENDING_LOCAL_REF_STATE)
-        current_state = GLOBAL_REF_STATE;
-      gc_references += cnt;
-      std::map<DistributedID, int>::iterator finder =
-          detailed_nested_gc_references.find(source);
-      if (finder == detailed_nested_gc_references.end())
-        detailed_nested_gc_references[source] = cnt;
-      else
-        finder->second += cnt;
+      {
+        AutoLock gc(gc_lock);
+        legion_assert(is_global<false /*need lock*/>());
+        if (current_state != PENDING_LOCAL_REF_STATE)
+        {
+          // A bare first reference on a non-owner replica arms the
+          // deferred restart so its release is owner-visible
+          if ((gc_references == 0) && (downgrade_owner != local_space))
+            pending_downgrade_restart = true;
+          gc_references += cnt;
+          std::map<DistributedID, int>::iterator finder =
+              detailed_nested_gc_references.find(source);
+          if (finder == detailed_nested_gc_references.end())
+            detailed_nested_gc_references[source] = cnt;
+          else
+            finder->second += cnt;
+          return;
+        }
+      }
+      // This replica already cast a ready vote in a downgrade round, so
+      // the add must acquire through the downgrade owner; a denial is
+      // impossible under the caller contract (see add_gc_reference)
+      if (!acquire_global(cnt, source, detailed_nested_gc_references))
+        std::abort();
     }
 
     //--------------------------------------------------------------------------
@@ -801,6 +882,7 @@ namespace Legion {
               downgrade_lamport_clock);
         else
         {
+          report_post_shutdown_send("downgrade restart", did, downgrade_owner);
           DistributedDowngradeRestart rez;
           rez.serialize(did);
           rez.serialize(downgrade_owner);  // candidate: the owner itself
@@ -1074,6 +1156,7 @@ namespace Legion {
           // you can't even check whether it is safe to downgrade this
           // node or not since we're not the downgrade owner so we have
           // to notify the downgrade owner about the unpacked references
+          report_post_shutdown_send("downgrade restart", did, downgrade_owner);
           DistributedDowngradeRestart rez;
           rez.serialize(did);
           rez.serialize(local_space);  // propose ourselves as the candidate
@@ -1085,7 +1168,7 @@ namespace Legion {
         {
           // We have outstanding gc_references (state was promoted from
           // PENDING_LOCAL_REF_STATE back to GLOBAL_REF_STATE by an
-          // add_gc_reference, or we never went pending). The downgrade
+          // acquire grant, or we never went pending). The downgrade
           // owner can't act on this notification yet anyway, so defer
           // it until our gc_references returns to zero so we send one
           // consolidated DowngradeRestart per release cycle.
@@ -1166,6 +1249,7 @@ namespace Legion {
         pending_downgrade_restart = false;
         if (downgrade_owner != local_space)
         {
+          report_post_shutdown_send("downgrade restart", did, downgrade_owner);
           DistributedDowngradeRestart rez;
           rez.serialize(did);
           rez.serialize(local_space);  // propose ourselves as the candidate
@@ -1296,13 +1380,13 @@ namespace Legion {
       legion_assert(gc_references == 0);
       // Should be in the GLOBAL_REF_STATE on the owner and
       // PENDING_LOCAL_REF_STATE if we're not the downgrade owner
-      // GLOBAL is legal for any ownership here (finding F17): a remote
-      // replica that ready-voted in the committing round can be silently
-      // promoted back to GLOBAL by a covered (uncounted) add_gc_reference
-      // before the round decides; the covering discipline guarantees the
-      // commit waited for the cover chain to quiesce, so applying the
-      // success at GLOBAL is exactly right (and gc_references == 0 above
-      // still holds at delivery because no cover can exist post-commit).
+      // GLOBAL is legal for any ownership here (findings F17/F23): a
+      // remote replica that ready-voted in the committing round can be
+      // promoted back to GLOBAL by an acquire grant whose counted
+      // reference has since been removed; the grant's packed reference
+      // and the deferred restart it arms both veto any round that could
+      // race it, so applying the success at GLOBAL is exactly right (and
+      // gc_references == 0 above still holds at delivery).
       legion_assert(
           (current_state == GLOBAL_REF_STATE) ||
           ((current_state == PENDING_LOCAL_REF_STATE) &&
@@ -1575,6 +1659,7 @@ namespace Legion {
         // leaks the object.
         if (downgrade_owner_version > candidate_version)
         {
+          report_post_shutdown_send("downgrade restart", did, downgrade_owner);
           DistributedDowngradeRestart rez;
           rez.serialize(did);
           rez.serialize(candidate);
@@ -1811,6 +1896,8 @@ namespace Legion {
                 // Hand the veto we were holding to the new owner as a
                 // restart proposing us: it must not conclude we're quiet
                 pending_downgrade_restart = false;
+                report_post_shutdown_send(
+                    "downgrade restart", did, notready_owner);
                 DistributedDowngradeRestart rez2;
                 rez2.serialize(did);
                 rez2.serialize(local_space);
@@ -2093,23 +2180,36 @@ namespace Legion {
     template bool ValidDistributedCollectable::is_valid<true>(void) const;
     template bool ValidDistributedCollectable::is_valid<false>(void) const;
 
+#ifndef LEGION_DEBUG_GC
     //--------------------------------------------------------------------------
     void ValidDistributedCollectable::add_valid_reference(int cnt)
     //--------------------------------------------------------------------------
     {
-      AutoLock gc(gc_lock);
-      legion_assert(is_valid<false /*need lock*/>());
-      // Promote the current state back up if we had a pending downgrade
-      if (current_state == PENDING_GLOBAL_REF_STATE)
-        current_state = VALID_REF_STATE;
-#ifdef LEGION_DEBUG_GC
-      valid_references += cnt;
-#else
-      valid_references.fetch_add(cnt);
-#endif
+      {
+        AutoLock gc(gc_lock);
+        legion_assert(is_valid<false /*need lock*/>());
+        if (current_state != PENDING_GLOBAL_REF_STATE)
+        {
+          // A bare first reference on a replica that is not the downgrade
+          // owner is invisible to the owner, so arm the deferred restart:
+          // the removal that returns us to zero then sends one
+          // consolidated DowngradeRestart and collection can proceed
+          if ((valid_references.load() == 0) &&
+              (downgrade_owner != local_space))
+            pending_downgrade_restart = true;
+          valid_references.fetch_add(cnt);
+          return;
+        }
+      }
+      // This replica already cast a ready vote in a valid-level downgrade
+      // round, so a bare add here could silently resurrect counts the
+      // round's tallies have consumed. Acquire through the downgrade
+      // owner instead; a denial is impossible under the caller contract
+      // (see add_gc_reference)
+      if (!acquire_valid(cnt))
+        std::abort();
     }
 
-#ifndef LEGION_DEBUG_GC
     //--------------------------------------------------------------------------
     bool ValidDistributedCollectable::remove_valid_reference(int cnt)
     //--------------------------------------------------------------------------
@@ -2128,18 +2228,31 @@ namespace Legion {
         ReferenceSource source, int cnt)
     //--------------------------------------------------------------------------
     {
-      AutoLock gc(gc_lock);
-      legion_assert(is_valid<false /*need lock*/>());
-      // Promote the current state back up if we had a pending downgrade
-      if (current_state == PENDING_GLOBAL_REF_STATE)
-        current_state = VALID_REF_STATE;
-      valid_references += cnt;
-      std::map<ReferenceSource, int>::iterator finder =
-          detailed_base_valid_references.find(source);
-      if (finder == detailed_base_valid_references.end())
-        detailed_base_valid_references[source] = cnt;
-      else
-        finder->second += cnt;
+      {
+        AutoLock gc(gc_lock);
+        legion_assert(is_valid<false /*need lock*/>());
+        if (current_state != PENDING_GLOBAL_REF_STATE)
+        {
+          // A bare first reference on a non-owner replica arms the
+          // deferred restart so its release is owner-visible
+          if ((valid_references == 0) && (downgrade_owner != local_space))
+            pending_downgrade_restart = true;
+          valid_references += cnt;
+          std::map<ReferenceSource, int>::iterator finder =
+              detailed_base_valid_references.find(source);
+          if (finder == detailed_base_valid_references.end())
+            detailed_base_valid_references[source] = cnt;
+          else
+            finder->second += cnt;
+          return;
+        }
+      }
+      // This replica already cast a ready vote in a valid-level downgrade
+      // round, so the add must acquire through the downgrade owner; a
+      // denial is impossible under the caller contract (see
+      // add_gc_reference)
+      if (!acquire_valid(cnt, source, detailed_base_valid_references))
+        std::abort();
     }
 
     //--------------------------------------------------------------------------
@@ -2147,18 +2260,31 @@ namespace Legion {
         DistributedID source, int cnt)
     //--------------------------------------------------------------------------
     {
-      AutoLock gc(gc_lock);
-      legion_assert(is_valid<false /*need lock*/>());
-      // Promote the current state back up if we had a pending downgrade
-      if (current_state == PENDING_GLOBAL_REF_STATE)
-        current_state = VALID_REF_STATE;
-      valid_references += cnt;
-      std::map<DistributedID, int>::iterator finder =
-          detailed_nested_valid_references.find(source);
-      if (finder == detailed_nested_valid_references.end())
-        detailed_nested_valid_references[source] = cnt;
-      else
-        finder->second += cnt;
+      {
+        AutoLock gc(gc_lock);
+        legion_assert(is_valid<false /*need lock*/>());
+        if (current_state != PENDING_GLOBAL_REF_STATE)
+        {
+          // A bare first reference on a non-owner replica arms the
+          // deferred restart so its release is owner-visible
+          if ((valid_references == 0) && (downgrade_owner != local_space))
+            pending_downgrade_restart = true;
+          valid_references += cnt;
+          std::map<DistributedID, int>::iterator finder =
+              detailed_nested_valid_references.find(source);
+          if (finder == detailed_nested_valid_references.end())
+            detailed_nested_valid_references[source] = cnt;
+          else
+            finder->second += cnt;
+          return;
+        }
+      }
+      // This replica already cast a ready vote in a valid-level downgrade
+      // round, so the add must acquire through the downgrade owner; a
+      // denial is impossible under the caller contract (see
+      // add_gc_reference)
+      if (!acquire_valid(cnt, source, detailed_nested_valid_references))
+        std::abort();
     }
 
     //--------------------------------------------------------------------------
@@ -2237,6 +2363,11 @@ namespace Legion {
           case VALID_REF_STATE:
             {
               // No downgrade in progress so we can just add the references
+              // This is a bare first reference (the covered fast path
+              // returned above), so on a non-owner replica arm the
+              // deferred restart to keep its release owner-visible
+              if (downgrade_owner != local_space)
+                pending_downgrade_restart = true;
 #ifdef LEGION_DEBUG_GC
               valid_references += cnt;
               typename std::map<T, int>::iterator finder =
@@ -2310,6 +2441,27 @@ namespace Legion {
     template bool ValidDistributedCollectable::acquire_valid<DistributedID>(
         int, DistributedID, std::map<DistributedID, int>&);
 #endif
+
+    //--------------------------------------------------------------------------
+    void ValidDistributedCollectable::record_acquired_valid_reference(int cnt)
+    //--------------------------------------------------------------------------
+    {
+      AutoLock gc(gc_lock);
+      legion_assert(is_valid<false /*need lock*/>());
+      // The counted reference packed by the downgrade owner rolls back
+      // any ready vote this replica cast in the round the acquire raced
+      if (current_state == PENDING_GLOBAL_REF_STATE)
+        current_state = VALID_REF_STATE;
+      // A bare first reference on a non-owner replica arms the deferred
+      // restart so its release is owner-visible
+      if ((valid_references == 0) && (downgrade_owner != local_space))
+        pending_downgrade_restart = true;
+#ifdef LEGION_DEBUG_GC
+      valid_references += cnt;
+#else
+      valid_references.fetch_add(cnt);
+#endif
+    }
 
     //--------------------------------------------------------------------------
     bool ValidDistributedCollectable::acquire_valid_remote(
@@ -2455,8 +2607,9 @@ namespace Legion {
       ValidDistributedCollectable* local =
           static_cast<ValidDistributedCollectable*>(
               runtime->find_distributed_collectable(did));
-      // Just add the valid reference for now
-      local->add_valid_reference(count);
+      // Apply the granted reference (this may roll back a pending vote,
+      // which only the acquire grant is allowed to do)
+      local->record_acquired_valid_reference(count);
       // Unpack the valid reference packed by acquire_valid_remote
       local->unpack_valid_ref(derez);
       result->store(true);
@@ -2557,6 +2710,7 @@ namespace Legion {
           // you can't even check whether it is safe to downgrade this
           // node or not since we're not the downgrade owner so we have
           // to notify the downgrade owner about the unpacked references
+          report_post_shutdown_send("downgrade restart", did, downgrade_owner);
           DistributedDowngradeRestart rez;
           rez.serialize(did);
           rez.serialize(local_space);  // propose ourselves as the candidate
@@ -2568,7 +2722,7 @@ namespace Legion {
         {
           // We have outstanding valid_references (state was promoted from
           // PENDING_GLOBAL_REF_STATE back to VALID_REF_STATE by an
-          // add_valid_reference, or we never went pending). Defer the
+          // acquire grant, or we never went pending). Defer the
           // notification until our valid_references returns to zero.
           pending_downgrade_restart = true;
         }
@@ -2604,9 +2758,9 @@ namespace Legion {
         // Should be in the GLOBAL_REF_STATE on the owner and
         // PENDING_LOCAL_REF_STATE if we're not the downgrade owner
         // VALID is legal for any ownership here: the valid-level analog
-        // of the covered promotion (add_valid_reference bumps
-        // PENDING_GLOBAL back to VALID without notifying the round
-        // owner); see finding F17
+        // of the grant promotion (an acquire grant bumps PENDING_GLOBAL
+        // back to VALID and its vetoes keep the tallies honest); see
+        // findings F17/F23
         legion_assert(
             (current_state == VALID_REF_STATE) ||
             ((current_state == PENDING_GLOBAL_REF_STATE) &&
