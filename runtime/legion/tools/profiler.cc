@@ -3897,16 +3897,22 @@ namespace Legion {
         }
       }
       // Make our instance
-      implicit_profiler = new LegionProfInstance(this, current, external);
+      LegionProfInstance* const local_instance =
+          new LegionProfInstance(this, current, external);
+      implicit_profiler = local_instance;
       // Only do this after we've set up our thread-local profiler as
       // it might take a lock and end up waiting on an event
       if (!external.exists())
         record_processor(current);
-      // Add it to the list lock free
+      // Add it to the list lock free. Note that we must use our local copy
+      // here and not implicit_profiler: if record_processor waited then this
+      // task may have been resumed on a different kernel thread whose
+      // implicit_profiler is a different instance that is already in the
+      // list, and pushing that one again would make the list cyclic.
       LegionProfInstance* head = instances.load();
-      implicit_profiler->next.store(head);
-      while (!instances.compare_exchange_weak(head, implicit_profiler))
-        implicit_profiler->next.store(head);
+      local_instance->next.store(head);
+      while (!instances.compare_exchange_weak(head, local_instance))
+        local_instance->next.store(head);
     }
 
   }  // namespace Internal
