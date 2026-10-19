@@ -180,22 +180,6 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
-    /*static*/ void DistributedCollectable::report_post_shutdown_send(
-        const char* message, DistributedID did, AddressSpaceID target)
-    //--------------------------------------------------------------------------
-    {
-      // TODO: debug tripwire to be removed before merging
-      if (!runtime->shutdown_committed.load())
-        return;
-      log_shutdown.error(
-          "POST-SHUTDOWN GC SEND: node %d sending %s for distributed "
-          "collectable %llx (collectable kind %d) to node %d after "
-          "finalize_runtime began",
-          runtime->address_space, message, did,
-          (int)LEGION_DISTRIBUTED_HELP_DECODE(did), target);
-    }
-
-    //--------------------------------------------------------------------------
     template<bool NEED_LOCK>
     bool DistributedCollectable::is_global(void) const
     //--------------------------------------------------------------------------
@@ -882,7 +866,6 @@ namespace Legion {
               downgrade_lamport_clock);
         else
         {
-          report_post_shutdown_send("downgrade restart", did, downgrade_owner);
           DistributedDowngradeRestart rez;
           rez.serialize(did);
           rez.serialize(downgrade_owner);  // candidate: the owner itself
@@ -1156,7 +1139,6 @@ namespace Legion {
           // you can't even check whether it is safe to downgrade this
           // node or not since we're not the downgrade owner so we have
           // to notify the downgrade owner about the unpacked references
-          report_post_shutdown_send("downgrade restart", did, downgrade_owner);
           DistributedDowngradeRestart rez;
           rez.serialize(did);
           rez.serialize(local_space);  // propose ourselves as the candidate
@@ -1249,7 +1231,6 @@ namespace Legion {
         pending_downgrade_restart = false;
         if (downgrade_owner != local_space)
         {
-          report_post_shutdown_send("downgrade restart", did, downgrade_owner);
           DistributedDowngradeRestart rez;
           rez.serialize(did);
           rez.serialize(local_space);  // propose ourselves as the candidate
@@ -1659,7 +1640,6 @@ namespace Legion {
         // leaks the object.
         if (downgrade_owner_version > candidate_version)
         {
-          report_post_shutdown_send("downgrade restart", did, downgrade_owner);
           DistributedDowngradeRestart rez;
           rez.serialize(did);
           rez.serialize(candidate);
@@ -1896,8 +1876,6 @@ namespace Legion {
                 // Hand the veto we were holding to the new owner as a
                 // restart proposing us: it must not conclude we're quiet
                 pending_downgrade_restart = false;
-                report_post_shutdown_send(
-                    "downgrade restart", did, notready_owner);
                 DistributedDowngradeRestart rez2;
                 rez2.serialize(did);
                 rez2.serialize(local_space);
@@ -2710,7 +2688,6 @@ namespace Legion {
           // you can't even check whether it is safe to downgrade this
           // node or not since we're not the downgrade owner so we have
           // to notify the downgrade owner about the unpacked references
-          report_post_shutdown_send("downgrade restart", did, downgrade_owner);
           DistributedDowngradeRestart rez;
           rez.serialize(did);
           rez.serialize(local_space);  // propose ourselves as the candidate

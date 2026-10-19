@@ -417,8 +417,7 @@ namespace Legion {
                                   legion_collective_radix, address_space,
                                   total_address_spaces) :
                               nullptr),
-        shutdown_committed(false), prepared_for_shutdown(false),
-        total_outstanding_tasks(0),
+        prepared_for_shutdown(false), total_outstanding_tasks(0),
         outstanding_top_level_tasks(initialize_outstanding_top_level_tasks(
             address_space, total_address_spaces, legion_collective_radix)),
         local_procs(locals), local_utils(local_utilities),
@@ -1511,10 +1510,6 @@ namespace Legion {
         std::vector<Realm::Event>& shutdown_preconditions)
     //--------------------------------------------------------------------------
     {
-      // TODO: debug tripwire to be removed before merging: everything
-      // from here on runs after the quiescence decision, so any Legion
-      // message sent after this point is a shutdown hazard
-      shutdown_committed.store(true);
       // We send messages to the next address spaces up the
       // tree from us to do the shutdown
       Realm::ProfilingRequestSet empty_requests;
@@ -4236,14 +4231,6 @@ namespace Legion {
       MessageManager* result = message_managers[sid].load();
       if (result != nullptr)
         return result;
-      // TODO: debug tripwire to be removed before merging: creating a
-      // messenger after finalize_runtime means a message escaped the
-      // shutdown quiescence accounting (likely crashing shortly after)
-      if (shutdown_committed.load())
-        log_shutdown.error(
-            "POST-SHUTDOWN MESSENGER: node %d creating a messenger for "
-            "node %d after finalize_runtime began",
-            address_space, sid);
       // If we made it here, then we don't have a message manager yet
       // re-take the lock and re-check to see if we don't have a manager
       // If we still don't then we need to make one

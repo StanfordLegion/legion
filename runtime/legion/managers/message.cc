@@ -230,24 +230,6 @@ namespace Legion {
         bool response, RtEvent flush_precondition)
     //--------------------------------------------------------------------------
     {
-      // TODO: debug tripwire to be removed before merging: any message
-      // sent after finalize_runtime began escaped the shutdown quiescence
-      // accounting and can arrive at a node that already tore down
-      if (runtime->shutdown_committed.load())
-      {
-#define CTRL_REPL_NAMES(kind, name) name,
-#define MESSAGE_NAMES(kind, type, name, resp, escape_ctx, escape_op) name,
-        static const char* const message_kind_names[LAST_SEND_KIND] = {
-            LEGION_SHARD_COLLECTIVE_ACTIVE_MESSAGES(CTRL_REPL_NAMES)
-                LEGION_ACTIVE_MESSAGES(MESSAGE_NAMES)};
-#undef CTRL_REPL_NAMES
-#undef MESSAGE_NAMES
-        log_shutdown.error(
-            "POST-SHUTDOWN SEND: node %d sending \"%s\" (kind %d) to "
-            "node %d after finalize_runtime began",
-            runtime->address_space, message_kind_names[kind], kind,
-            remote_address_space);
-      }
       return channels[channel].send_message(
           kind, rez, flush_precondition, target, response);
     }

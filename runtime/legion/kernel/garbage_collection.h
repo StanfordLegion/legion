@@ -274,12 +274,6 @@ namespace Legion {
       friend class DistributedDowngradeUpdate;
       friend class DistributedDowngradeRestart;
       friend class DistributedRegistrationResponse;
-    protected:
-      // TODO: debug tripwire to be removed before merging: report any
-      // downgrade protocol send that happens after finalize_runtime
-      // began and therefore escaped the shutdown quiescence accounting
-      static void report_post_shutdown_send(
-          const char* message, DistributedID did, AddressSpaceID target);
     private:
       // Apply a reference granted by the acquire protocol: the counted
       // reference packed by the downgrade owner rolls back any ready

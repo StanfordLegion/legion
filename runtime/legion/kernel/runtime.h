@@ -1186,11 +1186,6 @@ namespace Legion {
           Processor p);
     protected:
       static RtBarrier find_or_wait_for_startup_barrier(void);
-    public:
-      // TODO: debug tripwire to be removed before merging: set once
-      // finalize_runtime begins so sends that escape the shutdown
-      // quiescence accounting can be detected and reported
-      std::atomic<bool> shutdown_committed;
     protected:
       bool prepared_for_shutdown;
     protected:
