@@ -1983,12 +1983,20 @@ namespace Legion {
           const FieldMask overlap = mask & it->second;
           if (!overlap)
             continue;
-          to_invalidate_previous.insert(it->first, overlap);
+          const bool first_time =
+              to_invalidate_previous.insert(it->first, overlap);
           it.filter(overlap);
           if (!it->second)
-            // Don't remove the refernce, it's in to_invalidate_previous
+          {
             to_delete.emplace_back(it->first);
-          else
+            // The accumulator must hold exactly one reference per child. The
+            // first insert takes over this parent's reference; a later one
+            // already has its own, so release the parent's reference here. It
+            // cannot be the last one.
+            if (!first_time)
+              legion_no_skip_assert(!it->first->remove_reference());
+          }
+          else if (first_time)
             it->first->add_reference();
         }
         for (typename std::vector<EqKDNode<DIM, T>*>::const_iterator it =
@@ -2010,12 +2018,20 @@ namespace Legion {
           const FieldMask overlap = mask & it->second;
           if (!overlap)
             continue;
-          to_invalidate_previous.insert(it->first, overlap);
+          const bool first_time =
+              to_invalidate_previous.insert(it->first, overlap);
           it.filter(overlap);
           if (!it->second)
-            // Don't remove the refernce, it's in to_invalidate_previous
+          {
             to_delete.emplace_back(it->first);
-          else
+            // The accumulator must hold exactly one reference per child. The
+            // first insert takes over this parent's reference; a later one
+            // already has its own, so release the parent's reference here. It
+            // cannot be the last one.
+            if (!first_time)
+              legion_no_skip_assert(!it->first->remove_reference());
+          }
+          else if (first_time)
             it->first->add_reference();
         }
         for (typename std::vector<EqKDNode<DIM, T>*>::const_iterator it =
