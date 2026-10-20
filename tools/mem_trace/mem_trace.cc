@@ -52,13 +52,21 @@
 #define SKIP_COUNT 0
 
 // Output file paths — %s = nodename, %d = pid
+// The directory comes from MEM_TRACE_DIR (default ".").
 #ifdef CSV
-#define LOGFILE_FORMAT "./mem_trace_%s_%d.csv"
+#define LOGFILE_FORMAT "%s/mem_trace_%s_%d.csv"
 #else
-#define LOGFILE_FORMAT "./mem_trace_%s_%d.bin"
+#define LOGFILE_FORMAT "%s/mem_trace_%s_%d.bin"
 #endif
-#define BACKTRACE_FILE_FORMAT "./backtrace_%s_%d.raw"
-#define MAPS_FILE_FORMAT      "./maps_%s_%d.txt"
+#define BACKTRACE_FILE_FORMAT "%s/backtrace_%s_%d.raw"
+#define MAPS_FILE_FORMAT      "%s/maps_%s_%d.txt"
+
+// Environment:
+//   MEM_TRACE_DIR         output directory (default ".")
+//   MEM_TRACE_RANKS       comma-separated SLURM_PROCID values to trace, or
+//                         "all"; if unset every process is traced
+//   MEM_TRACE_UNBUFFERED  set to 1 to write events unbuffered (slow, but
+//                         nothing is lost if the process is SIGKILLed)
 
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -114,6 +122,29 @@ FILE *outfile = NULL;
 static int bt_fd = -1;
 static std::unordered_set<uintptr_t> *seen_hashes = NULL;
 static struct timespec start_time;
+static volatile int tracing_disabled = 0;
+static char out_dir[1024] = ".";
+static char out_buffer[1 << 22];
+
+static int rank_selected(void)
+{
+    const char *ranks = getenv("MEM_TRACE_RANKS");
+    if (ranks == NULL || ranks[0] == '\0' || strcmp(ranks, "all") == 0)
+        return 1;
+    const char *me = getenv("SLURM_PROCID");
+    if (me == NULL) me = getenv("PMI_RANK");
+    if (me == NULL) return 0;
+    long r = atol(me);
+    const char *p = ranks;
+    while (*p) {
+        char *end;
+        long v = strtol(p, &end, 10);
+        if (end == p) break;
+        if (v == r) return 1;
+        p = (*end == ',') ? end + 1 : end;
+    }
+    return 0;
+}
 
 static float elapsed_time()
 {
@@ -178,7 +209,7 @@ static void dump_maps(void)
     struct utsname uts;
     uname(&uts);
     char path[1024];
-    snprintf(path, sizeof(path), MAPS_FILE_FORMAT, uts.nodename, getpid());
+    snprintf(path, sizeof(path), MAPS_FILE_FORMAT, out_dir, uts.nodename, getpid());
     int src = open("/proc/self/maps", O_RDONLY);
     int dst = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (src >= 0 && dst >= 0) {
@@ -192,6 +223,7 @@ static void dump_maps(void)
 }
 
 int start_call() {
+    if (tracing_disabled) return 1;
     pthread_mutex_lock(&init_mutex);
     if (!initializing) {
       clock_gettime(CLOCK_MONOTONIC, &start_time);
@@ -226,16 +258,42 @@ int start_call() {
       temp_mremap         = (void* (*)(void*, size_t, size_t, int, ...))     dlsym(RTLD_NEXT, "mremap");
 #endif
 
+      if (!rank_selected()) {
+        real_malloc         = temp_malloc;
+        real_calloc         = temp_calloc;
+        real_realloc        = temp_realloc;
+        real_free           = temp_free;
+        real_memalign       = temp_memalign;
+        real_valloc         = temp_valloc;
+        real_posix_memalign = temp_posix_memalign;
+        real_aligned_alloc  = temp_aligned_alloc;
+        real_reallocarray   = temp_reallocarray;
+        real_pvalloc        = temp_pvalloc;
+#ifdef TRACE_MMAP
+        real_mremap         = temp_mremap;
+#endif
+        tracing_disabled = 1;
+        pthread_mutex_unlock(&internal_mutex);
+        return 1;
+      }
+      const char *dir = getenv("MEM_TRACE_DIR");
+      if (dir != NULL && dir[0] != '\0')
+        snprintf(out_dir, sizeof(out_dir), "%s", dir);
+
       struct utsname buf;
       uname(&buf);
-      char filename[1024];
-      sprintf(filename, LOGFILE_FORMAT, buf.nodename, getpid());
+      char filename[2048];
+      snprintf(filename, sizeof(filename), LOGFILE_FORMAT, out_dir, buf.nodename, getpid());
       #ifdef CSV
       outfile = fopen(filename, "w");
       #else
       outfile = fopen(filename, "wb");
       #endif
-      setvbuf(outfile, NULL, _IONBF, 0);
+      const char *unbuf = getenv("MEM_TRACE_UNBUFFERED");
+      if (unbuf != NULL && atoi(unbuf) != 0)
+        setvbuf(outfile, NULL, _IONBF, 0);
+      else
+        setvbuf(outfile, out_buffer, _IOFBF, sizeof(out_buffer));
 
       if (!temp_malloc || !temp_calloc || !temp_realloc || !temp_memalign ||
           !temp_valloc || !temp_posix_memalign || !temp_free ||
@@ -263,8 +321,8 @@ int start_call() {
       real_mremap         = temp_mremap;
 #endif
 
-      char bt_filename[1024];
-      sprintf(bt_filename, BACKTRACE_FILE_FORMAT, buf.nodename, getpid());
+      char bt_filename[2048];
+      snprintf(bt_filename, sizeof(bt_filename), BACKTRACE_FILE_FORMAT, out_dir, buf.nodename, getpid());
       bt_fd = open(bt_filename, O_WRONLY | O_CREAT | O_TRUNC, 0644);
       seen_hashes = new std::unordered_set<uintptr_t>();
       dump_maps();

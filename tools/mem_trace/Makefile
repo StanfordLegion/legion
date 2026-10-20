@@ -14,10 +14,13 @@
 # limitations under the License.
 #
 
-all: mem_trace.so mem_trace_csv
+all: mem_trace.so mem_trace_csv mem_trace_peak
 
 mem_trace.so: mem_trace.cc mem_trace.h backtrace_record.h
 	g++ -shared -fPIC -o mem_trace.so mem_trace.cc -lpthread -ldl -rdynamic -O3
 
 mem_trace_csv: mem_trace_csv.cc mem_trace.h backtrace_record.h
 	g++ -o mem_trace_csv mem_trace_csv.cc -O3
+
+mem_trace_peak: mem_trace_peak.cc mem_trace.h
+	g++ -o mem_trace_peak mem_trace_peak.cc -O3
