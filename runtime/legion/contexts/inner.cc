@@ -1240,10 +1240,12 @@ namespace Legion {
       {
         std::sort(children.begin(), children.end());
         creation_child = creation_target_space;
-        while (!std::binary_search(
-            children.begin(), children.end(), creation_child))
+        // Off-path nodes also receive creation nodes for subscriptions.
+        // Stop at the origin if no child leads to the creation target.
+        while ((creation_child != origin_space) &&
+               !std::binary_search(
+                   children.begin(), children.end(), creation_child))
         {
-          legion_assert(creation_child != origin_space);
           creation_child =
               target_mapping.get_parent(origin_space, creation_child);
         }
