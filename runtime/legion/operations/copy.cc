@@ -1145,6 +1145,7 @@ namespace Legion {
       // and issue the across copies, first set up the sync precondition
       ApEvent init_precondition = compute_sync_precondition(trace_info);
       // Register the source and destination regions
+      across_sources.resize(src_requirements.size());
       for (unsigned idx = 0; idx < src_requirements.size(); idx++)
       {
         InstanceSet src_targets, dst_targets, gather_targets, scatter_targets;
@@ -1235,7 +1236,7 @@ namespace Legion {
           if (!output.src_source_instances[idx].empty())
             physical_convert_sources(
                 src_requirements[idx], output.src_source_instances[idx],
-                across_sources,
+                across_sources[idx],
                 runtime->safe_mapper ? &acquired_instances : nullptr);
           // This is a bit weird but we don't currently have any mechanism
           // for passing the reservations that we find in these cases through
@@ -1483,10 +1484,11 @@ namespace Legion {
         {
           legion_assert(!local_precondition.exists());
           // Normal copy across
+          legion_assert(index < across_sources.size());
           copy_post = copy_across(
               src_requirements[index], dst_requirements[index],
               src_versions[index], dst_versions[index], src_targets,
-              dst_targets, across_sources, index, trace_info.dst_index,
+              dst_targets, across_sources[index], index, trace_info.dst_index,
               init_precondition, src_ready, dst_ready, predication_guard,
               atomic_locks[index], trace_info, applied_conditions);
         }

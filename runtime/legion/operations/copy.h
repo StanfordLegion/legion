@@ -314,7 +314,9 @@ namespace Legion {
     protected:  // for support with mapping
       MapperManager* mapper;
     protected:
-      std::vector<PhysicalManager*> across_sources;
+      // Per source requirement, the mapper-selected source instances
+      // for a virtually mapped source requirement.
+      std::vector<std::vector<PhysicalManager*> > across_sources;
       std::map<PhysicalManager*, unsigned> acquired_instances;
       std::set<RtEvent> map_applied_conditions;
     protected:
