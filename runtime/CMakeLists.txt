@@ -456,6 +456,16 @@ if(Legion_USE_CUDA)
 
   set_target_cuda_standard(LegionRuntime STANDARD ${Legion_CUDA_STANDARD})
   set_target_cuda_architectures(LegionRuntime ARCHITECTURES ${Legion_CUDA_ARCH})
+
+  # Legion's CUDA reduction kernels require the CUDA runtime even when
+  # the downstream application does not directly use CUDA.
+  string(TOUPPER "${CMAKE_CUDA_RUNTIME_LIBRARY}" _legion_cudart_kind)
+  if(_legion_cudart_kind STREQUAL "STATIC")
+    target_link_libraries(LegionRuntime PRIVATE CUDA::cudart_static)
+  elseif(_legion_cudart_kind STREQUAL "SHARED")
+    target_link_libraries(LegionRuntime PRIVATE CUDA::cudart)
+  endif()
+  unset(_legion_cudart_kind)
 endif()
 
 if(Legion_USE_HIP)
