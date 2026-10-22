@@ -355,6 +355,8 @@ namespace Legion {
           std::vector<Memory>& future_locations,
           std::map<std::pair<Memory, bool>, PoolBounds>& pool_bounds,
           std::deque<InstanceSet>& physical_instances) const;
+      // Whether the cached mapping of a task replays it in this process
+      bool is_local_replay(const TraceLocalID& tlid) const;
       void get_task_reservations(
           SingleTask* task, std::map<Reservation, bool>& reservations) const;
       void get_allreduce_mapping(

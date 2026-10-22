@@ -94,7 +94,8 @@ namespace Legion {
     public:
       void check_target_processors(void) const;
       void update_target_processor(void);
-      void expand_replay_slices(std::list<SliceTask*>& slices);
+      void expand_replay_slices(
+          std::list<SliceTask*>& slices, const PhysicalTemplate* tpl);
     protected:
       virtual void trigger_task_commit(void) override;
     public:
