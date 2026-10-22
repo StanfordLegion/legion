@@ -142,7 +142,11 @@ namespace Legion {
           ApEvent effects) = 0;
       virtual void register_must_epoch(void) = 0;
     public:
-      void pack_multi_task(Serializer& rez, AddressSpaceID target);
+      // Packs the future handles of points_to_send or, if it is empty (the
+      // points are not enumerated yet), of every point of the slice's space
+      void pack_multi_task(
+          Serializer& rez, AddressSpaceID target,
+          const std::vector<PointTask*>& points_to_send);
       void unpack_multi_task(
           Deserializer& derez, std::set<RtEvent>& ready_events);
     public:

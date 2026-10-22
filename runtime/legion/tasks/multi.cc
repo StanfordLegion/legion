@@ -19,6 +19,7 @@
 #include "legion/nodes/index.h"
 #include "legion/managers/mapper.h"
 #include "legion/tasks/index.h"
+#include "legion/tasks/point.h"
 #include "legion/tasks/slice.h"
 
 namespace Legion {
@@ -440,7 +441,9 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
-    void MultiTask::pack_multi_task(Serializer& rez, AddressSpaceID target)
+    void MultiTask::pack_multi_task(
+        Serializer& rez, AddressSpaceID target,
+        const std::vector<PointTask*>& points_to_send)
     //--------------------------------------------------------------------------
     {
       RezCheck z(rez);
@@ -450,6 +453,33 @@ namespace Legion {
       rez.serialize(redop);
       if (redop > 0)
         rez.serialize<bool>(deterministic_redop);
+      else if ((future_handles != nullptr) && !points_to_send.empty())
+      {
+        // Pack only the handles of the points that we are sending. They
+        // can be fewer than the points of our index space: each one-point
+        // slice of a trace replay keeps the index space of the slice it was
+        // split from, and points that the mapper relocates or lets be
+        // stolen leave the rest of their slice behind. A handle's packed
+        // reference is unpacked where its point's future is set, so the
+        // handles of the points that stay here must stay here.
+        const std::map<DomainPoint, PackedFutureHandle>& handles =
+            future_handles->handles;
+        rez.serialize(points_to_send.size());
+        for (PointTask* const point : points_to_send)
+        {
+          std::map<DomainPoint, PackedFutureHandle>::const_iterator finder =
+              handles.find(point->index_point);
+          legion_assert(finder != handles.end());
+          rez.serialize(finder->first);
+          rez.serialize(finder->second.future_did);
+          rez.serialize(finder->second.lamport_clock);
+#ifdef LEGION_DEBUG
+          // Sent packed reference
+          finder->second.released = true;
+#endif
+        }
+        rez.serialize(future_map_coordinate);
+      }
       else if (future_handles != nullptr)
       {
         // Only pack the IDs for our local points
