@@ -8225,7 +8225,7 @@ class Operation(object):
             src_index = copy_index
             dst_index = copy_index + num_copies
             src_idx_index = copy_index + 2*num_copies
-            dst_idx_index = copy_idnex + 3*num_copies
+            dst_idx_index = copy_index + 3*num_copies
             for point in itervalues(self.points):
                 src_mappings = point.find_mapping(src_index)
                 dst_mappings = point.find_mapping(dst_index)
@@ -8426,6 +8426,8 @@ class Operation(object):
         # If this was predicated there might not be any mappings
         if not self.mappings:
             return True
+        src_points = src_req.logical_node.get_point_set()
+        dst_points = dst_req.logical_node.get_point_set()
         src_idx_points = src_idx_req.logical_node.get_point_set()
         dst_idx_points = dst_idx_req.logical_node.get_point_set()
         # There should always be the same points in both sets
@@ -8455,8 +8457,10 @@ class Operation(object):
             copy_points = src_idx_points & dst_idx_points
         else:
             copy_points = src_idx_points
-        if len(copy_points == 0):
+        if len(copy_points) == 0:
             return True
+        collective_src = self.index_owner is not None and self.index_owner.collective_src
+        collective_dst = self.index_owner is not None and self.index_owner.collective_dst
         # We just need to verify these region requirements one time
         src_idx_versions = dict()
         if not src_idx_req.logical_node.verify_physical_coherence(
@@ -8517,7 +8521,7 @@ class Operation(object):
                         src_idx_field, src_idx_inst, src_idx_req, 
                         dst_idx_field, dst_idx_inst, dst_idx_req, copy_redop)
             local_copies.add(copy)
-            if self.collective_src or self.collective_dst:
+            if collective_src or collective_dst:
                 global_copies = self.index_owner.find_collective_copies(copy_idx,
                                             perform_checks, src_field, dst_field, 
                                             src_idx_field, dst_idx_field, copy_redop)
@@ -8526,12 +8530,12 @@ class Operation(object):
                 global_copies = local_copies
             if not src_req.logical_node.perform_indirect_copy_verification(self,
                     copy_redop, perform_checks, 
-                    global_copies if self.collective_src else local_copies, 
+                    global_copies if collective_src else local_copies,
                     src_points, src_depth, src_field, src_req, src_inst, src_versions):
                 return False
             if not dst_req.logical_node.perform_indirect_copy_verification(self,
                     copy_redop, perform_checks, 
-                    global_copies if self.collective_dst else local_copies,
+                    global_copies if collective_dst else local_copies,
                     dst_points, dst_depth, dst_field, dst_req, dst_inst, dst_versions):
                 return False
             if not src_req.logical_node.verify_physical_postconditions(src_depth,
@@ -8748,7 +8752,7 @@ class Operation(object):
                 assert num_reqs % 4 == 0
                 num_copies = num_reqs // 4
                 for idx in xrange(num_copies):
-                    if not self.verify_indirection_requirements(idx, idx, self.reqs[idx],
+                    if not self.verify_indirect_requirements(idx, idx, self.reqs[idx],
                             idx+num_copies, self.reqs[idx+num_copies],
                             idx+2*num_copies, self.reqs[idx+2*num_copies],
                             idx+3*num_copies, self.reqs[idx+3*num_copies], perform_checks):
