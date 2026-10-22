@@ -367,10 +367,24 @@ namespace Legion {
         last_copy = Runtime::ignorefaults(last_copy);
         // Merge the preconditions into this result so they are still reflected
         // in the completion for this operation even if the operation ends up
-        // being predicated out
-        const ApEvent precondition = Runtime::merge_events(
-            nullptr, copy_precondition, src_indirect_precondition,
-            dst_indirect_precondition);
+        // being predicated out. With shadow indirections that includes the
+        // copies that updated the shadow instances: they are not predicated,
+        // and the individual copies that waited on them are skipped when
+        // poisoned, but they still read the indirection instance and write
+        // the shadow instances.
+        std::vector<ApEvent> preconditions;
+        if (copy_precondition.exists())
+          preconditions.emplace_back(copy_precondition);
+        if (src_indirect_precondition.exists())
+          preconditions.emplace_back(src_indirect_precondition);
+        if (dst_indirect_precondition.exists())
+          preconditions.emplace_back(dst_indirect_precondition);
+        if (shadow_indirections && !individual_field_indexes.empty())
+          for (const ApEvent& pre : indirection_preconditions)
+            if (pre.exists())
+              preconditions.emplace_back(pre);
+        const ApEvent precondition =
+            Runtime::merge_events(nullptr, preconditions);
         if (precondition.exists())
         {
           if (last_copy.exists())
