@@ -301,7 +301,8 @@ namespace Legion {
       if (!copy_events.empty())
         return Runtime::merge_events(&trace_info, copy_events);
       else
-        return ApEvent::NO_AP_EVENT;
+        // Nothing copied, but still depend on the preconditions of our users
+        return Runtime::merge_events(&trace_info, precondition, targets_ready);
     }
 
     //--------------------------------------------------------------------------

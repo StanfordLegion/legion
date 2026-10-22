@@ -270,20 +270,21 @@ namespace Legion {
       if (has_empty_preimages)
       {
         // Empty copies still carry the collective and indirection ordering.
-        last_copy = Runtime::merge_events(
+        // Do not update last_copy since we did not issue a copy.
+        ApEvent result = Runtime::merge_events(
             nullptr, copy_precondition, src_indirect_precondition,
             dst_indirect_precondition);
         // Give the recorded instruction its own output event.
         if (trace_info.recording || (spy_logging_level > LIGHT_SPY_LOGGING))
-          Runtime::rename_event(last_copy);
+          Runtime::rename_event(result);
         if (spy_logging_level > LIGHT_SPY_LOGGING)
         {
           LegionSpy::log_indirect_events(
               op->get_unique_op_id(), expr->expr_id,
-              unique_indirections_identifier, copy_precondition, last_copy);
+              unique_indirections_identifier, copy_precondition, result);
           for (unsigned idx = 0; idx < src_fields.size(); idx++)
             LegionSpy::log_indirect_field(
-                last_copy, src_fields[idx].field_id,
+                result, src_fields[idx].field_id,
                 (idx < src_unique_events.size()) ? src_unique_events[idx] :
                                                    LgEvent::NO_LG_EVENT,
                 src_fields[idx].indirect_index, dst_fields[idx].field_id,
@@ -291,7 +292,7 @@ namespace Legion {
                                                    LgEvent::NO_LG_EVENT,
                 dst_fields[idx].indirect_index, dst_fields[idx].redop_id);
         }
-        return last_copy;
+        return result;
       }
       legion_assert(src_fields.size() == dst_fields.size());
       // Now that we know we're going to do this copy add any profling requests
@@ -363,13 +364,15 @@ namespace Legion {
         // Merge the preconditions into this result so they are still reflected
         // in the completion for this operation even if the operation ends up
         // being predicated out
-        if (copy_precondition.exists())
+        const ApEvent precondition = Runtime::merge_events(
+            nullptr, copy_precondition, src_indirect_precondition,
+            dst_indirect_precondition);
+        if (precondition.exists())
         {
           if (last_copy.exists())
-            last_copy =
-                Runtime::merge_events(nullptr, last_copy, copy_precondition);
+            last_copy = Runtime::merge_events(nullptr, last_copy, precondition);
           else
-            last_copy = copy_precondition;
+            last_copy = precondition;
         }
       }
       if (spy_logging_level > LIGHT_SPY_LOGGING)

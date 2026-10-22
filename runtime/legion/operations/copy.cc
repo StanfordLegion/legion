@@ -2268,9 +2268,11 @@ namespace Legion {
       RegionNode* dst_node = runtime->get_node(dst_req.region);
       IndexSpaceExpression* copy_expr = runtime->intersect_index_spaces(
           src_node->row_source, dst_node->row_source);
-      // Quick out if there is nothing to copy to
+      // Quick out if there is nothing to copy to, but the result still
+      // has to depend on the preconditions of all our instance users
       if (copy_expr->is_empty())
-        return ApEvent::NO_AP_EVENT;
+        return Runtime::merge_events(
+            &trace_info, precondition, src_ready, dst_ready);
       // Perform the copies/reductions across
       InnerContext* context = find_physical_context(dst_index);
       op::vector<op::FieldMaskMap<InstanceView>> target_views;
@@ -2458,8 +2460,11 @@ namespace Legion {
       Runtime::trigger_event(
           local_pre, local_precondition, trace_info, map_applied_events);
       // Empty points still contribute instance users to collective traces.
+      // Otherwise we move nothing, but the result still has to depend on
+      // the preconditions of all our instance users
       if (copy_expr->is_empty() && !trace_info.recording)
-        return local_pre;
+        return Runtime::merge_events(
+            &trace_info, local_pre, dst_ready, idx_ready);
       CopyAcrossUnstructured* across = copy_expr->create_across_unstructured(
           reservations, compute_preimages, shadow_indirections);
       across->add_reference();
@@ -2595,8 +2600,11 @@ namespace Legion {
       Runtime::trigger_event(
           local_pre, local_precondition, trace_info, map_applied_events);
       // Empty points still contribute instance users to collective traces.
+      // Otherwise we move nothing, but the result still has to depend on
+      // the preconditions of all our instance users
       if (copy_expr->is_empty() && !trace_info.recording)
-        return local_pre;
+        return Runtime::merge_events(
+            &trace_info, local_pre, src_ready, idx_ready);
       CopyAcrossUnstructured* across = copy_expr->create_across_unstructured(
           reservations, compute_preimages, shadow_indirections);
       across->add_reference();
@@ -2745,8 +2753,11 @@ namespace Legion {
       Runtime::trigger_event(
           local_pre, local_precondition, trace_info, map_applied_events);
       // Empty points still contribute instance users to collective traces.
+      // Otherwise we move nothing, but the result still has to depend on
+      // the preconditions of all our instance users
       if (copy_expr->is_empty() && !trace_info.recording)
-        return local_pre;
+        return Runtime::merge_events(
+            &trace_info, local_pre, src_idx_ready, dst_idx_ready);
       CopyAcrossUnstructured* across = copy_expr->create_across_unstructured(
           reservations, compute_preimages, shadow_indirections);
       across->add_reference();
