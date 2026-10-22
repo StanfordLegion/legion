@@ -814,6 +814,9 @@ namespace Legion {
           }
           else
           {
+            // Tightening can also discard the sparsity map for dense results.
+            if (!preimage.dense() && tightened.dense())
+              preimage.destroy();
             preimage = tightened;
             nonempty_indexes.emplace_back(idx);
           }
