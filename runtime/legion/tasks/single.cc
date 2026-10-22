@@ -3648,6 +3648,18 @@ namespace Legion {
     void SingleTask::record_inner_termination(ApEvent termination_event)
     //--------------------------------------------------------------------------
     {
+      // Inner tasks can run before their regions are ready, and mispredication
+      // can skip execution altogether. Preserve those preconditions in the
+      // termination event registered with the physical instances.
+      std::vector<ApEvent> preconditions;
+      for (unsigned idx = 0; idx < regions.size(); idx++)
+        if (region_preconditions[idx].exists())
+          preconditions.emplace_back(region_preconditions[idx]);
+      if (execution_fence_event.exists())
+        preconditions.emplace_back(execution_fence_event);
+      if (termination_event.exists())
+        preconditions.emplace_back(termination_event);
+      termination_event = Runtime::merge_events(nullptr, preconditions);
       if (single_task_termination.exists())
         Runtime::trigger_event_untraced(
             single_task_termination, termination_event);
