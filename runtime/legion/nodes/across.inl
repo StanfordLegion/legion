@@ -108,6 +108,16 @@ namespace Legion {
         const bool recurrent_replay, const unsigned stage)
     //--------------------------------------------------------------------------
     {
+      if (copy_domain.empty())
+      {
+        // Empty points still carry the collective and indirection ordering.
+        last_copy = Runtime::merge_events(
+            nullptr, copy_precondition, src_indirect_precondition,
+            dst_indirect_precondition);
+        if (trace_info.recording)
+          Runtime::rename_event(last_copy);
+        return last_copy;
+      }
       if (stage == 0)
       {
         RtEvent src_preimages_ready, dst_preimages_ready;
@@ -259,11 +269,15 @@ namespace Legion {
       }
       if (has_empty_preimages)
       {
+        // Empty copies still carry the collective and indirection ordering.
+        last_copy = Runtime::merge_events(
+            nullptr, copy_precondition, src_indirect_precondition,
+            dst_indirect_precondition);
+        // Give the recorded instruction its own output event.
+        if (trace_info.recording || (spy_logging_level > LIGHT_SPY_LOGGING))
+          Runtime::rename_event(last_copy);
         if (spy_logging_level > LIGHT_SPY_LOGGING)
         {
-          ApUserEvent new_last_copy = Runtime::create_ap_user_event(nullptr);
-          Runtime::trigger_event_untraced(new_last_copy);
-          last_copy = new_last_copy;
           LegionSpy::log_indirect_events(
               op->get_unique_op_id(), expr->expr_id,
               unique_indirections_identifier, copy_precondition, last_copy);
@@ -276,10 +290,8 @@ namespace Legion {
                 (idx < dst_unique_events.size()) ? dst_unique_events[idx] :
                                                    LgEvent::NO_LG_EVENT,
                 dst_fields[idx].indirect_index, dst_fields[idx].redop_id);
-          return last_copy;
         }
-        else
-          return ApEvent::NO_AP_EVENT;
+        return last_copy;
       }
       legion_assert(src_fields.size() == dst_fields.size());
       // Now that we know we're going to do this copy add any profling requests
@@ -333,7 +345,14 @@ namespace Legion {
             priority));
       }
       else
+      {
+        // Recurrent replays can reuse preimages without reading the current
+        // indirection instance, so retain its precondition explicitly.
+        copy_pre = Runtime::merge_events(
+            nullptr, copy_pre, src_indirect_precondition,
+            dst_indirect_precondition);
         last_copy = issue_individual_copies(op, copy_pre, requests);
+      }
       // Release any reservations
       for (const std::pair<const Reservation, bool>& it : reservations)
         Runtime::release_reservation(it.first, last_copy);
@@ -820,7 +839,7 @@ namespace Legion {
         // Note we don't bother doing this with legion spy since it doesn't
         // know how to analyze these anyway
         individual_field_indexes.resize(nonempty_indexes.size());
-        indirection_preconditions.resize(
+        indirection_preconditions.assign(
             nonempty_indexes.size(), indirection_event);
         // If we're doing to shadow indirections, update the indirection
         // event to encompass the previous copy to handle WAR dependences
