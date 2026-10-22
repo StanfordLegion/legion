@@ -21,6 +21,7 @@
  * Built-in reduction operators for the primitive types
  */
 
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <limits>
@@ -1090,7 +1091,7 @@ namespace Legion {
     typedef float LHS;
     typedef float RHS;
 
-    static constexpr float identity = std::numeric_limits<float>::lowest();
+    static constexpr float identity = -std::numeric_limits<float>::infinity();
     static constexpr int REDOP_ID = LEGION_REDOP_MAX_FLOAT32;
 
     template<bool EXCLUSIVE>
@@ -1105,7 +1106,7 @@ namespace Legion {
     typedef double LHS;
     typedef double RHS;
 
-    static constexpr double identity = std::numeric_limits<double>::lowest();
+    static constexpr double identity = -std::numeric_limits<double>::infinity();
     static constexpr int REDOP_ID = LEGION_REDOP_MAX_FLOAT64;
 
     template<bool EXCLUSIVE>
@@ -1278,7 +1279,7 @@ namespace Legion {
     typedef float LHS;
     typedef float RHS;
 
-    static constexpr float identity = std::numeric_limits<float>::max();
+    static constexpr float identity = std::numeric_limits<float>::infinity();
     static constexpr int REDOP_ID = LEGION_REDOP_MIN_FLOAT32;
 
     template<bool EXCLUSIVE>
@@ -1293,7 +1294,7 @@ namespace Legion {
     typedef double LHS;
     typedef double RHS;
 
-    static constexpr double identity = std::numeric_limits<double>::max();
+    static constexpr double identity = std::numeric_limits<double>::infinity();
     static constexpr int REDOP_ID = LEGION_REDOP_MIN_FLOAT64;
 
     template<bool EXCLUSIVE>
@@ -1470,7 +1471,7 @@ namespace Legion {
     typedef int32_t LHS;
     typedef int32_t RHS;
 
-    static constexpr int32_t identity = 0xFFFF;
+    static constexpr int32_t identity = ~int32_t(0);
     static constexpr int REDOP_ID = LEGION_REDOP_AND_INT32;
 
     template<bool EXCLUSIVE>
@@ -1485,7 +1486,7 @@ namespace Legion {
     typedef int64_t LHS;
     typedef int64_t RHS;
 
-    static constexpr int64_t identity = 0xFFFFFFFFL;
+    static constexpr int64_t identity = ~int64_t(0);
     static constexpr int REDOP_ID = LEGION_REDOP_AND_INT64;
 
     template<bool EXCLUSIVE>
@@ -1545,7 +1546,7 @@ namespace Legion {
     typedef uint64_t LHS;
     typedef uint64_t RHS;
 
-    static constexpr uint64_t identity = 0xFFFFFFFFUL;
+    static constexpr uint64_t identity = ~uint64_t(0);
     static constexpr int REDOP_ID = LEGION_REDOP_AND_UINT64;
 
     template<bool EXCLUSIVE>
