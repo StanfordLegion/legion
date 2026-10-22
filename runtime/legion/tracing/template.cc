@@ -2766,6 +2766,20 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
+    bool PhysicalTemplate::is_local_replay(const TraceLocalID& tlid) const
+    //--------------------------------------------------------------------------
+    {
+      AutoLock t_lock(template_lock, false /*exclusive*/);
+      legion_assert(is_replaying());
+      CachedMappings::const_iterator finder = cached_mappings.find(tlid);
+      legion_assert(finder != cached_mappings.end());
+      legion_assert(!finder->second.target_procs.empty());
+      return (
+          finder->second.target_procs.front().address_space() ==
+          runtime->address_space);
+    }
+
+    //--------------------------------------------------------------------------
     void PhysicalTemplate::get_allreduce_mapping(
         AllReduceOp* allreduce, std::vector<Memory>& target_memories,
         size_t& future_size)

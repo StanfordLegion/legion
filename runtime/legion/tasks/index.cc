@@ -2510,11 +2510,9 @@ namespace Legion {
           this->clone_as_slice_task(internal_space, current_proc, false, false);
       // Count how many total points we need for this index space task
       total_points = new_slice->enumerate_points(false /*inline*/);
-      // We need to make one slice per point here in case we need to move
-      // points to remote nodes. The way we do slicing right now prevents
-      // us from knowing which point tasks are going remote until later in
-      // the replay so we have to be pessimistic here
-      new_slice->expand_replay_slices(slices);
+      // Points that the replay moves to remote nodes need slices of their
+      // own; the template's cached mappings say which points those are
+      new_slice->expand_replay_slices(slices, tpl);
       // Then do the replay on all the slices
       for (SliceTask* const slice : slices) slice->trigger_replay();
     }

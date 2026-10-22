@@ -20,6 +20,7 @@
 #include "legion/operations/mustepoch.h"
 #include "legion/tasks/index.h"
 #include "legion/tasks/point.h"
+#include "legion/tracing/template.h"
 #include "legion/utilities/provenance.h"
 
 namespace Legion {
@@ -1581,17 +1582,57 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
-    void SliceTask::expand_replay_slices(std::list<SliceTask*>& slices)
+    void SliceTask::expand_replay_slices(
+        std::list<SliceTask*>& slices, const PhysicalTemplate* tpl)
     //--------------------------------------------------------------------------
     {
       legion_assert(!points.empty());
       legion_assert(is_origin_mapped());
-      // For each point give it its own slice owner in case we need to
-      // to move it remotely as part of the replay
-      while (points.size() > 1)
+      // A point that the replay sends to another node must have a slice
+      // owner of its own, since sending a slice sends all of its points.
+      // The points that replay in this process can all stay in this slice:
+      // giving each of them its own slice only adds slice operations to
+      // map, complete, commit and deactivate. Points of concurrent index
+      // tasks keep a slice each, as their concurrent groups count one point
+      // per slice here.
+      std::vector<PointTask*> moved;
+      if (!concurrent_task)
       {
-        PointTask* point = points.back();
-        points.pop_back();
+        std::vector<PointTask*> local;
+        local.reserve(points.size());
+        if (runtime->total_address_spaces == 1)
+          local.swap(points);
+        else
+        {
+          for (PointTask* const point : points)
+          {
+            if (tpl->is_local_replay(point->get_trace_local_id()))
+              local.emplace_back(point);
+            else
+              moved.emplace_back(point);
+          }
+          points.clear();
+        }
+        if (local.empty())
+        {
+          // No local points: keep the first point here as before
+          local.emplace_back(moved.front());
+          moved.erase(moved.begin());
+        }
+        points.swap(local);
+      }
+      else
+      {
+        // Keep only the first point here
+        moved.assign(points.begin() + 1, points.end());
+        points.resize(1);
+      }
+      // Give each of the other points its own slice owner (in the order in
+      // which they used to be split off, last point first)
+      for (std::vector<PointTask*>::const_reverse_iterator it = moved.rbegin();
+           it != moved.rend(); it++)
+      {
+        PointTask* point = *it;
         SliceTask* new_owner = clone_as_slice_task(
             internal_space, current_proc, false /*recurse*/,
             false /*stealable*/);
@@ -1609,13 +1650,14 @@ namespace Legion {
         }
         slices.emplace_back(new_owner);
       }
-      // Always add ourselves as the last point
+      // Always add ourselves as the last slice
       slices.emplace_back(this);
       num_unmapped_points = points.size();
       num_uncompleted_points.store(points.size());
       num_uncommitted_points = points.size();
       if (concurrent_task)
       {
+        legion_assert(points.size() == 1);
         std::map<Color, ConcurrentGroup>::iterator finder =
             concurrent_groups.find(points.back()->concurrent_color);
         legion_assert(finder != concurrent_groups.end());
