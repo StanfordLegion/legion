@@ -2235,8 +2235,9 @@ namespace Legion {
                 repl_ctx->owner_shard))
           return DependentPartitionOp::trigger_thunk(
               handle, instances_ready, mapped_insts, info, color);
-        else
-          return ApEvent::NO_AP_EVENT;
+        // Even without a local computation, our instance user must retain
+        // the preconditions of the mapped instance.
+        return instances_ready;
       }
     }
 
