@@ -851,7 +851,13 @@ namespace Legion {
       // Legion Spy doesn't understand preimages, so go through and build
       // indirections for everything even if we are empty
       if (nonempty_indexes.empty() && (spy_logging_level <= LIGHT_SPY_LOGGING))
+      {
+        // None of the old shadow instances are needed anymore
+        for (const std::pair<const Memory, ShadowInstance>& shadow_entry :
+             old_shadows)
+          shadow_entry.second.instance.destroy(last_copy);
         return true;
+      }
       const unsigned base_offset = indirections.size();
       if (compute_preimages && (spy_logging_level <= LIGHT_SPY_LOGGING) &&
           (source ? dst_indirections.empty() : src_indirections.empty()))
@@ -986,9 +992,8 @@ namespace Legion {
                       legion_assert(memory_finder != indirect_memories.end());
                       ApEvent ready = update_shadow_indirection(
                           shadow, unique_event, indirection_event,
-                          (memory_finder->second == nonempty_index) ?
-                              new_preimages[idx] :
-                              copy_domain,
+                          (memory_finder->second == idx) ? new_preimages[idx] :
+                                                           copy_domain,
                           op,
                           is_range_indirection ? sizeof(Rect<D2, T2>) :
                                                  sizeof(Point<D2, T2>),
@@ -1012,9 +1017,8 @@ namespace Legion {
                     ApEvent ready = update_shadow_indirection(
                         finder->second.instance, finder->second.unique_event,
                         indirection_event,
-                        (memory_finder->second == nonempty_index) ?
-                            new_preimages[idx] :
-                            copy_domain,
+                        (memory_finder->second == idx) ? new_preimages[idx] :
+                                                         copy_domain,
                         op,
                         is_range_indirection ? sizeof(Rect<D2, T2>) :
                                                sizeof(Point<D2, T2>),
