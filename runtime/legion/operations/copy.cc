@@ -4770,8 +4770,13 @@ namespace Legion {
           dst_collectives[idx] = new IndirectRecordExchange(
               ctx, ctx->get_next_collective_index(COLLECTIVE_LOC_81));
       }
-      if (!src_indirect_requirements.empty() ||
-          !dst_indirect_requirements.empty())
+      // Only collective indirections use these barriers. Shards with points
+      // do not arrive on them for non-collective copies, which would leave
+      // incomplete generations in the context's shared barrier pool.
+      if ((!src_indirect_requirements.empty() &&
+           collective_src_indirect_points) ||
+          (!dst_indirect_requirements.empty() &&
+           collective_dst_indirect_points))
       {
         legion_assert(
             src_indirect_requirements.empty() ||
