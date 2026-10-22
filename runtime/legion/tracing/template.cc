@@ -1705,8 +1705,17 @@ namespace Legion {
         TransitiveReductionState* state, bool deferred)
     //--------------------------------------------------------------------------
     {
-      // Transitive reduction inspired by Klaus Simon,
+      // Remove the transitive edges from the event graph of the template:
+      // an edge (u,v) is transitive if u also reaches v by another path, in
+      // which case a merge for v does not need u as an input. We build the
+      // graph (first stage) and sort it topologically (second stage), and
+      // then decide most edges with short searches (third stage) and the
+      // rest with reachability bitsets (fourth stage). This takes time
+      // quadratic in the size of the graph in the worst case but only
+      // linear memory. (We do not use a chain decomposition as in Simon's
       // "An improved algorithm for transitive closure on acyclic digraphs"
+      // since its memory grows with the size of the graph times its number
+      // of chains, which reached tens of GB per template on wide graphs.)
 
       // The transitive reduction can be a really long computation and we
       // don't want it monopolizing an entire processor while it's running
@@ -1715,6 +1724,23 @@ namespace Legion {
       // order of magnitude for other meta-tasks on most machines while still
       // being large enough to warm-up caches and make forward progress
       constexpr long long TIMEOUT = 2000;  // in microseconds
+      // The searches of the third stage may scan this many edges for each
+      // node before we leave the node to the fourth stage (anything from 500
+      // to 2000 performed about the same on the templates of real programs)
+      constexpr size_t SEARCH_BUDGET = 1000;
+      // We size the bitsets of the fourth stage to fit in this budget, but
+      // give each node at least MIN_BITSET_WORDS words (so graphs of more
+      // than about a million nodes go over it) so that the number of
+      // windows, and so of sweeps, grows at most linearly with the number
+      // of targets (64 MB was as fast as larger budgets on the templates of
+      // real programs, and up to twice as fast as 16 MB)
+      constexpr size_t BITSET_BUDGET = 64 << 20;  // in bytes
+      constexpr size_t MIN_BITSET_WORDS = 8;      // per node
+      // The sweeps of the fourth stage scan at most this many edges between
+      // two timeout checks, since a node with many successors and big
+      // bitsets could otherwise take much longer than a time slice (each
+      // edge costs at most one pass over a bitset, at most 362 words)
+      constexpr size_t SWEEP_EDGES = 4096;
       unsigned long long running_time = 0;
       unsigned long long previous_time =
           Realm::Clock::current_time_in_microseconds();
@@ -1938,81 +1964,38 @@ namespace Legion {
         remaining_edges.clear();
       }
 
-      // Third, construct a chain decomposition
+      // Third, find the transitive edges into each node v with two or more
+      // predecessors. An edge (u,v) is transitive if and only if u reaches
+      // another predecessor of v. We consider the predecessors of v from
+      // last to first in topological order. The last one cannot reach any
+      // of the others so we always keep it. Each of the others is
+      // transitive if and only if it reaches a predecessor that we kept,
+      // since any transitive predecessor that it reaches in turn reaches a
+      // kept one. We test that with a depth-first search that never goes
+      // past the last predecessor (edges only go forward in topological
+      // order) and that skips the nodes visited by earlier failed searches
+      // for v: those nodes reach no kept predecessor and cannot reach the
+      // predecessors still to be tested, which all come before them. Most
+      // searches are short but a few can explore much of the graph, so the
+      // searches for each node share a budget of edges to scan and we leave
+      // the nodes that run out of budget to the fourth stage. No later
+      // stage needs 'incoming', so we free the incoming edges of each node
+      // as we go (moving them into 'incoming_reduced' if there is only one).
       if (state->stage == 3)
       {
-        std::vector<unsigned>& chain_indices = state->chain_indices;
-        if (chain_indices.empty())
-        {
-          chain_indices.resize(topo_order.size(), -1U);
-          state->pos = chain_indices.size() - 1;
-        }
-
-        int pos = state->pos;
-        unsigned num_chains = state->num_chains;
-        while (true)
-        {
-          // Check for timeout
-          if (deferred)
-          {
-            unsigned long long current_time =
-                Realm::Clock::current_time_in_microseconds();
-            running_time += (current_time - previous_time);
-            if (TIMEOUT <= running_time)
-            {
-              // Hit the timeout so launch a continuation
-              state->pos = pos;
-              state->num_chains = num_chains;
-              TransitiveReductionArgs args(this, state);
-              runtime->issue_runtime_meta_task(args, LG_LOW_PRIORITY);
-              return;
-            }
-            else
-              previous_time = current_time;
-          }
-          while (pos >= 0 && chain_indices[pos] != -1U) --pos;
-          if (pos < 0)
-            break;
-          unsigned curr = topo_order[pos];
-          while (incoming[curr].size() > 0)
-          {
-            chain_indices[inv_topo_order[curr]] = num_chains;
-            const std::vector<unsigned>& in = incoming[curr];
-            bool found = false;
-            for (unsigned iidx = 0; iidx < in.size(); ++iidx)
-            {
-              unsigned next = in[iidx];
-              if (chain_indices[inv_topo_order[next]] == -1U)
-              {
-                found = true;
-                curr = next;
-                chain_indices[inv_topo_order[curr]] = num_chains;
-                break;
-              }
-            }
-            if (!found)
-              break;
-          }
-          chain_indices[inv_topo_order[curr]] = num_chains;
-          ++num_chains;
-        }
-        state->stage++;
-        state->num_chains = num_chains;
-      }
-
-      // Fourth, find the frontiers of chains that are connected to each node
-      if (state->stage == 4)
-      {
-        const unsigned num_chains = state->num_chains;
-        const std::vector<unsigned>& chain_indices = state->chain_indices;
-        std::vector<std::vector<int> >& all_chain_frontiers =
-            state->all_chain_frontiers;
-        if (all_chain_frontiers.empty())
-          all_chain_frontiers.resize(topo_order.size());
         std::vector<std::vector<unsigned> >& incoming_reduced =
             state->incoming_reduced;
-        if (incoming_reduced.empty())
-          incoming_reduced.resize(topo_order.size());
+        std::vector<unsigned>& visited = state->visited;
+        std::vector<unsigned>& kept = state->kept;
+        std::vector<unsigned>& targets = state->targets;
+        std::vector<unsigned>& target_lows = state->target_lows;
+        // Grow these node by node rather than resizing them up front, which
+        // would touch all of their memory in one time slice; this works
+        // since the searches for a node only visit the nodes before it
+        incoming_reduced.reserve(topo_order.size());
+        visited.reserve(topo_order.size());
+        kept.reserve(topo_order.size());
+        std::vector<unsigned> preds, stack, touched;
         for (unsigned idx = state->iteration; idx < topo_order.size(); idx++)
         {
           // Check for timeout
@@ -2032,38 +2015,257 @@ namespace Legion {
             else
               previous_time = current_time;
           }
-          std::vector<int> chain_frontiers(num_chains, -1);
-          const std::vector<unsigned>& in = incoming[topo_order[idx]];
+          incoming_reduced.emplace_back();
+          visited.emplace_back(-1U);
+          kept.emplace_back(-1U);
+          std::vector<unsigned>& in = incoming[topo_order[idx]];
           std::vector<unsigned>& in_reduced = incoming_reduced[idx];
-          for (unsigned iidx = 0; iidx < in.size(); ++iidx)
+          if (in.size() < 2)
           {
-            int rank = inv_topo_order[in[iidx]];
-            legion_assert((unsigned)rank < idx);
-            const std::vector<int>& pred_chain_frontiers =
-                all_chain_frontiers[rank];
-            for (unsigned k = 0; k < num_chains; ++k)
-              chain_frontiers[k] =
-                  std::max(chain_frontiers[k], pred_chain_frontiers[k]);
+            in_reduced.swap(in);
+            continue;
           }
-          for (unsigned iidx = 0; iidx < in.size(); ++iidx)
+          preds.clear();
+          for (const unsigned& pred : in)
+            preds.emplace_back(inv_topo_order[pred]);
+          std::vector<unsigned>().swap(in);
+          if (preds.size() > (SEARCH_BUDGET + 1))
           {
-            int rank = inv_topo_order[in[iidx]];
-            unsigned chain_idx = chain_indices[rank];
-            if (chain_frontiers[chain_idx] < rank)
+            // Every search scans at least the edge to this node, so the
+            // searches for this many predecessors would run out of budget
+            // (unless many of the edges are duplicates)
+            targets.emplace_back(idx);
+            target_lows.emplace_back(
+                *std::min_element(preds.begin(), preds.end()));
+            continue;
+          }
+          std::sort(preds.begin(), preds.end(), std::greater<unsigned>());
+          const unsigned last = preds.front();
+          legion_assert(last < idx);
+          kept[last] = idx;
+          in_reduced.emplace_back(topo_order[last]);
+          size_t budget = SEARCH_BUDGET;
+          bool exhausted = false;
+          for (unsigned pidx = 1; !exhausted && (pidx < preds.size()); pidx++)
+          {
+            const unsigned pred = preds[pidx];
+            // Skip duplicate edges (an across copy can have the same event
+            // as several of its preconditions)
+            if (pred == preds[pidx - 1])
+              continue;
+            bool found = false;
+            stack.clear();
+            touched.clear();
+            stack.emplace_back(pred);
+            while (!found && !stack.empty())
             {
-              in_reduced.emplace_back(in[iidx]);
-              chain_frontiers[chain_idx] = rank;
+              const std::vector<unsigned>& out =
+                  outgoing[topo_order[stack.back()]];
+              stack.pop_back();
+              if (budget < out.size())
+              {
+                exhausted = true;
+                break;
+              }
+              budget -= out.size();
+              for (const unsigned& next : out)
+              {
+                const unsigned succ = inv_topo_order[next];
+                // Nodes after the last predecessor cannot reach any of them
+                if (last < succ)
+                  continue;
+                if (kept[succ] == idx)
+                {
+                  found = true;
+                  break;
+                }
+                if (visited[succ] != idx)
+                {
+                  visited[succ] = idx;
+                  touched.emplace_back(succ);
+                  stack.emplace_back(succ);
+                }
+              }
+            }
+            if (found)
+            {
+              // A successful search may stop before exploring all the nodes
+              // it visited, so later searches for this node must not skip
+              // them
+              for (const unsigned& node : touched) visited[node] = -1U;
+            }
+            else if (!exhausted)
+            {
+              kept[pred] = idx;
+              in_reduced.emplace_back(topo_order[pred]);
             }
           }
-          legion_assert(in.size() == 0 || in_reduced.size() > 0);
-          all_chain_frontiers[idx].swap(chain_frontiers);
+          if (exhausted)
+          {
+            // Leave this node to the fourth stage
+            in_reduced.clear();
+            targets.emplace_back(idx);
+            target_lows.emplace_back(preds.back());
+          }
         }
         state->stage++;
         state->iteration = 0;
-        all_chain_frontiers.clear();
+        // Release the memory now rather than when the result is applied,
+        // which may be much later
+        std::vector<unsigned>().swap(visited);
+        std::vector<unsigned>().swap(kept);
+        std::vector<std::vector<unsigned> >().swap(incoming);
       }
 
-      // Lastly, suppress transitive dependences using chains
+      // Fourth, find the transitive edges into the nodes that the third
+      // stage left (the "targets") using bitsets of the targets that each
+      // node reaches. To bound the memory we handle the targets in windows
+      // of up to 64*words targets, each with one sweep over the nodes in
+      // reverse topological order from the last target of the window back
+      // to the earliest predecessor of any of its targets. For each node u
+      // we first take the union of the bitsets of its successors, which is
+      // the set of targets that u reaches through one of its successors: an
+      // edge (u,t) into a target t is transitive if and only if t is in that
+      // set. Adding the targets among the successors of u then gives the
+      // bitset of u.
+      if (state->stage == 4)
+      {
+        const std::vector<unsigned>& targets = state->targets;
+        const std::vector<unsigned>& target_lows = state->target_lows;
+        std::vector<std::vector<unsigned> >& incoming_reduced =
+            state->incoming_reduced;
+        std::vector<uint64_t>& bitsets = state->bitsets;
+        std::vector<unsigned>& bitset_stamps = state->bitset_stamps;
+        const size_t num_nodes = topo_order.size();
+        // The number of words in the bitset of each node
+        const size_t words =
+            targets.empty() ?
+                0 :
+                std::min<size_t>(
+                    (targets.size() + 63) / 64,
+                    std::max<size_t>(
+                        MIN_BITSET_WORDS,
+                        BITSET_BUDGET / (num_nodes * sizeof(uint64_t))));
+        // Reserve the memory up front so that growing the bitsets never
+        // copies them, but leave it to the sweeps to zero it as they reach
+        // it so that no time slice has to touch all of it
+        bitsets.reserve(num_nodes * words);
+        bitset_stamps.reserve((words == 0) ? 0 : num_nodes);
+        while (state->window_start < targets.size())
+        {
+          const unsigned start = state->window_start;
+          const unsigned end =
+              unsigned(std::min<size_t>(targets.size(), start + 64 * words));
+          // Targets are in topological order
+          const unsigned last = targets[end - 1];
+          const unsigned low = *std::min_element(
+              target_lows.begin() + start, target_lows.begin() + end);
+          const unsigned window_words = (end - start + 63) / 64;
+          while (state->iteration <= (last - low))
+          {
+            // Check for timeout (the state is always up to date here)
+            if (deferred)
+            {
+              unsigned long long current_time =
+                  Realm::Clock::current_time_in_microseconds();
+              running_time += (current_time - previous_time);
+              if (TIMEOUT <= running_time)
+              {
+                // Hit the timeout so launch a continuation
+                TransitiveReductionArgs args(this, state);
+                runtime->issue_runtime_meta_task(args, LG_LOW_PRIORITY);
+                return;
+              }
+              else
+                previous_time = current_time;
+            }
+            const unsigned dist = state->iteration;
+            const unsigned idx = last - dist;
+            const std::vector<unsigned>& out = outgoing[topo_order[idx]];
+            if (bitset_stamps.size() <= dist)
+            {
+              bitset_stamps.resize(dist + 1, 0);
+              bitsets.resize((dist + 1) * words);
+            }
+            uint64_t* const bits = &bitsets[dist * words];
+            // We go over the successors twice, first to take the union of
+            // their bitsets and then to add the targets among them, and
+            // scan at most SWEEP_EDGES of them between two timeout checks
+            const size_t num_out = out.size();
+            const size_t stop =
+                std::min(2 * num_out, state->edge + SWEEP_EDGES);
+            size_t edge = state->edge;
+            for (/*nothing*/; edge < std::min(stop, num_out); edge++)
+            {
+              const unsigned succ = inv_topo_order[out[edge]];
+              if ((last < succ) || (bitset_stamps[last - succ] != end))
+                continue;
+              const uint64_t* const succ_bits = &bitsets[(last - succ) * words];
+              if (bitset_stamps[dist] == end)
+              {
+                for (unsigned widx = 0; widx < window_words; widx++)
+                  bits[widx] |= succ_bits[widx];
+              }
+              else
+              {
+                std::copy(succ_bits, succ_bits + window_words, bits);
+                bitset_stamps[dist] = end;
+              }
+            }
+            for (/*nothing*/; edge < stop; edge++)
+            {
+              const unsigned succ = inv_topo_order[out[edge - num_out]];
+              // Check whether the successor is a target of the window
+              // (it is no later than the last one, so 'finder' is valid)
+              if ((last < succ) || (succ < targets[start]))
+                continue;
+              const std::vector<unsigned>::const_iterator finder =
+                  std::lower_bound(
+                      targets.begin() + start, targets.begin() + end, succ);
+              if (*finder != succ)
+                continue;
+              if (bitset_stamps[dist] != end)
+              {
+                std::fill(bits, bits + window_words, 0);
+                bitset_stamps[dist] = end;
+              }
+              const unsigned bit = unsigned(finder - (targets.begin() + start));
+              const uint64_t mask = uint64_t(1) << (bit % 64);
+              // The edge is transitive if idx already reaches the target
+              // through another successor (this also drops duplicates)
+              if ((bits[bit / 64] & mask) != 0)
+                continue;
+              bits[bit / 64] |= mask;
+              incoming_reduced[succ].emplace_back(topo_order[idx]);
+            }
+            if (stop < (2 * num_out))
+              state->edge = unsigned(stop);
+            else
+            {
+              state->edge = 0;
+              state->iteration++;
+            }
+          }
+#ifdef LEGION_DEBUG
+          // The last predecessor of every target is never transitive
+          for (unsigned tidx = start; tidx < end; tidx++)
+            legion_assert(!incoming_reduced[targets[tidx]].empty());
+#endif
+          state->window_start = end;
+          state->iteration = 0;
+        }
+        state->stage++;
+        state->iteration = 0;
+        // Release the memory now rather than when the result is applied,
+        // which may be much later
+        std::vector<uint64_t>().swap(bitsets);
+        std::vector<unsigned>().swap(bitset_stamps);
+        std::vector<unsigned>().swap(state->targets);
+        std::vector<unsigned>().swap(state->target_lows);
+      }
+
+      // Lastly, rewrite the merges now if we are running inline, or else
+      // publish the result for check_finalize_transitive_reduction to apply
       if (deferred)
       {
         const RtUserEvent to_trigger = state->done;
