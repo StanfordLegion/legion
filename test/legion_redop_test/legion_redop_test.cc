@@ -92,6 +92,14 @@ template <> struct RedopTest<ProdReduction<bool> > {
   static bool invoke(const bool &x, const bool &y) { return x && y; }
 };
 
+// Most reductions use the same operation for apply and fold. Difference and
+// division instead combine RHS contributions with addition and multiplication.
+template <typename Redop> struct RedopFoldTest : RedopTest<Redop> {};
+template <typename T>
+struct RedopFoldTest<DiffReduction<T> > : RedopTest<SumReduction<T> > {};
+template <typename T>
+struct RedopFoldTest<DivReduction<T> > : RedopTest<ProdReduction<T> > {};
+
 template <typename T>
 static typename std::enable_if<std::is_floating_point<T>::value, void>::type
 get_rand(T &v, RNG &rng) {
@@ -150,8 +158,8 @@ check_value(const T &a, const T &b, const char *name, const char *file,
   const T epsilon = 2 * std::numeric_limits<T>::epsilon();
   if (!fuzzyCompare(a, b, epsilon)) {
     std::cout << std::setprecision(10) << "Comparision failed at " << file
-              << ':' << line << '(' << name << ")! Expected " << (unsigned)a
-              << ", got " << (unsigned)b << std::endl;
+              << ':' << line << '(' << name << ")! Expected " << a
+              << ", got " << b << std::endl;
     assert(a == b);
   }
 }
@@ -213,7 +221,36 @@ void check_value<int8_t>(const int8_t &a, const int8_t &b, const char *name,
 
 #define CHECK_VALUE(a, b, name) check_value(a, b, name, __FILE__, __LINE__)
 
+template <typename Redop, bool APPLY_EXCLUSIVE, bool FOLD_EXCLUSIVE>
+static void test_redop_composition(const char *name) {
+  // Small, exactly representable values avoid overflow, zero divisors, and
+  // rounding differences when comparing the two ways of grouping operations.
+  const typename Redop::LHS x = typename Redop::LHS(12);
+  const typename Redop::RHS a = typename Redop::RHS(3);
+  const typename Redop::RHS b = typename Redop::RHS(2);
+  typename Redop::LHS sequential = x, grouped = x;
+  typename Redop::RHS folded = a;
+
+  Redop::template apply<APPLY_EXCLUSIVE>(sequential, a);
+  Redop::template apply<APPLY_EXCLUSIVE>(sequential, b);
+  Redop::template fold<FOLD_EXCLUSIVE>(folded, b);
+  Redop::template apply<APPLY_EXCLUSIVE>(grouped, folded);
+  CHECK_VALUE(sequential, grouped, name);
+
+  folded = Redop::identity;
+  Redop::template fold<FOLD_EXCLUSIVE>(folded, a);
+  CHECK_VALUE(a, folded, name);
+  folded = a;
+  Redop::template fold<FOLD_EXCLUSIVE>(folded, Redop::identity);
+  CHECK_VALUE(a, folded, name);
+}
+
 template <typename Redop> static void test_redop(const char *name, RNG &rng) {
+
+  test_redop_composition<Redop, true, true>(name);
+  test_redop_composition<Redop, true, false>(name);
+  test_redop_composition<Redop, false, true>(name);
+  test_redop_composition<Redop, false, false>(name);
 
   // Run the test over several different values
   for (size_t i = 0; i < 10; i++) {
@@ -235,6 +272,7 @@ template <typename Redop> static void test_redop(const char *name, RNG &rng) {
     CHECK_VALUE(gold_value, test_lhs, name);
     test_lhs = test_lhs_copy;
 
+    gold_value = RedopFoldTest<Redop>::invoke(test_lhs, test_rhs);
     Redop::template fold<true>(test_lhs, test_rhs);
     CHECK_VALUE(gold_value, test_lhs, name);
     test_lhs = test_lhs_copy;
@@ -245,8 +283,45 @@ template <typename Redop> static void test_redop(const char *name, RNG &rng) {
   }
 }
 
+template <typename Redop, bool EXCLUSIVE>
+static void test_identity(const typename Redop::RHS &value, const char *name) {
+  typename Redop::LHS applied = Redop::identity;
+  Redop::template apply<EXCLUSIVE>(applied, value);
+  CHECK_VALUE(value, applied, name);
+  typename Redop::RHS folded = Redop::identity;
+  Redop::template fold<EXCLUSIVE>(folded, value);
+  CHECK_VALUE(value, folded, name);
+  applied = value;
+  Redop::template apply<EXCLUSIVE>(applied, Redop::identity);
+  CHECK_VALUE(value, applied, name);
+  folded = value;
+  Redop::template fold<EXCLUSIVE>(folded, Redop::identity);
+  CHECK_VALUE(value, folded, name);
+}
+
+template <typename T> static void test_and_identity(const char *name) {
+  // Include every bit, especially the upper bits missing from the old identities.
+  const T value = ~T(0);
+  test_identity<AndReduction<T>, true>(value, name);
+  test_identity<AndReduction<T>, false>(value, name);
+}
+
+template <typename T> static void test_infinite_identities() {
+  const T infinity = std::numeric_limits<T>::infinity();
+  test_identity<MinReduction<T>, true>(infinity, "Min identity with +inf");
+  test_identity<MinReduction<T>, false>(infinity, "Min identity with +inf");
+  test_identity<MaxReduction<T>, true>(-infinity, "Max identity with -inf");
+  test_identity<MaxReduction<T>, false>(-infinity, "Max identity with -inf");
+}
+
 int main() {
   RNG rng;
+
+  test_and_identity<int32_t>("AndReduction<int32_t> identity");
+  test_and_identity<int64_t>("AndReduction<int64_t> identity");
+  test_and_identity<uint64_t>("AndReduction<uint64_t> identity");
+  test_infinite_identities<float>();
+  test_infinite_identities<double>();
 
 #define RUN_TEST(id, redop)                                                    \
   assert(redop::REDOP_ID == id);                                               \

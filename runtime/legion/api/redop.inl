@@ -1820,7 +1820,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DiffReduction<int8_t>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 -= rhs2;
+    rhs1 += rhs2;
   }
 
   template<>
@@ -1836,13 +1836,13 @@ namespace Legion {
     int newval = *ptr, oldval;
     do {
       RHS previous = __int2byte(newval, offset);
-      RHS next = previous - rhs2;
+      RHS next = previous + rhs2;
       oldval = newval;
       newval = __byte2int(newval, next, offset);
       newval = atomicCAS(ptr, oldval, newval);
     } while (oldval != newval);
 #else
-    __sync_fetch_and_sub(&rhs1, rhs2);
+    __sync_fetch_and_add(&rhs1, rhs2);
 #endif
   }
 
@@ -1913,7 +1913,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DiffReduction<int16_t>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 -= rhs2;
+    rhs1 += rhs2;
   }
 
   template<>
@@ -1928,7 +1928,7 @@ namespace Legion {
     unsigned short int* ptr = (unsigned short int*)&rhs1;
     do {
       oldval = newval;
-      newval -= rhs2;
+      newval += rhs2;
       newval = __ushort_as_short(
           atomicCAS(ptr, __short_as_ushort(oldval), __short_as_ushort(newval)));
     } while (oldval != newval);
@@ -1945,7 +1945,7 @@ namespace Legion {
       other = *((&rhs1) + 1);
       do {
         oldval = newval;
-        newval -= rhs2;
+        newval += rhs2;
         const unsigned int result = atomicCAS(
             ptr, __hiloshort2uint(other, oldval),
             __hiloshort2uint(other, newval));
@@ -1958,7 +1958,7 @@ namespace Legion {
       other = *((&rhs1) - 1);
       do {
         oldval = newval;
-        newval -= rhs2;
+        newval += rhs2;
         const unsigned int result = atomicCAS(
             ptr, __hiloshort2uint(oldval, other),
             __hiloshort2uint(newval, other));
@@ -1968,7 +1968,7 @@ namespace Legion {
     }
 #endif
 #else
-    __sync_fetch_and_sub(&rhs1, rhs2);
+    __sync_fetch_and_add(&rhs1, rhs2);
 #endif
   }
 
@@ -1994,7 +1994,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DiffReduction<int32_t>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 -= rhs2;
+    rhs1 += rhs2;
   }
 
   template<>
@@ -2002,9 +2002,9 @@ namespace Legion {
       RHS& rhs1, RHS rhs2)
   {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    atomicSub(&rhs1, rhs2);
+    atomicAdd(&rhs1, rhs2);
 #else
-    __sync_fetch_and_sub(&rhs1, rhs2);
+    __sync_fetch_and_add(&rhs1, rhs2);
 #endif
   }
 
@@ -2041,7 +2041,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DiffReduction<int64_t>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 -= rhs2;
+    rhs1 += rhs2;
   }
 
   template<>
@@ -2056,13 +2056,13 @@ namespace Legion {
     unsigned long long int* ptr = (unsigned long long int*)&rhs1;
     do {
       oldval = newval;
-      newval -= rhs2;
+      newval += rhs2;
       newval = __ulonglong_as_longlong(atomicCAS(
           ptr, __longlong_as_ulonglong(oldval),
           __longlong_as_ulonglong(newval)));
     } while (oldval != newval);
 #else
-    __sync_fetch_and_sub(&rhs1, rhs2);
+    __sync_fetch_and_add(&rhs1, rhs2);
 #endif
   }
 
@@ -2100,7 +2100,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DiffReduction<uint8_t>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 -= rhs2;
+    rhs1 += rhs2;
   }
 
   template<>
@@ -2116,13 +2116,13 @@ namespace Legion {
     unsigned int newval = *ptr, oldval;
     do {
       RHS previous = __uint2ubyte(newval, offset);
-      RHS next = previous - rhs2;
+      RHS next = previous + rhs2;
       oldval = newval;
       newval = __ubyte2uint(newval, next, offset);
       newval = atomicCAS(ptr, oldval, newval);
     } while (oldval != newval);
 #else
-    __sync_fetch_and_sub(&rhs1, rhs2);
+    __sync_fetch_and_add(&rhs1, rhs2);
 #endif
   }
 
@@ -2189,7 +2189,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DiffReduction<uint16_t>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 -= rhs2;
+    rhs1 += rhs2;
   }
 
   template<>
@@ -2201,7 +2201,7 @@ namespace Legion {
     RHS newval = rhs1, oldval;
     do {
       oldval = newval;
-      newval -= rhs2;
+      newval += rhs2;
       newval = atomicCAS(&rhs1, oldval, newval);
     } while (oldval != newval);
 #else
@@ -2217,7 +2217,7 @@ namespace Legion {
       other = *((&rhs1) + 1);
       do {
         oldval = newval;
-        newval -= rhs2;
+        newval += rhs2;
         const unsigned int result = atomicCAS(
             ptr, __hiloushort2uint(other, oldval),
             __hiloushort2uint(other, newval));
@@ -2230,7 +2230,7 @@ namespace Legion {
       other = *((&rhs1) - 1);
       do {
         oldval = newval;
-        newval -= rhs2;
+        newval += rhs2;
         const unsigned int result = atomicCAS(
             ptr, __hiloushort2uint(oldval, other),
             __hiloushort2uint(newval, other));
@@ -2240,7 +2240,7 @@ namespace Legion {
     }
 #endif
 #else
-    __sync_fetch_and_sub(&rhs1, rhs2);
+    __sync_fetch_and_add(&rhs1, rhs2);
 #endif
   }
 
@@ -2266,7 +2266,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DiffReduction<uint32_t>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 -= rhs2;
+    rhs1 += rhs2;
   }
 
   template<>
@@ -2274,9 +2274,9 @@ namespace Legion {
       RHS& rhs1, RHS rhs2)
   {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    atomicSub(&rhs1, rhs2);
+    atomicAdd(&rhs1, rhs2);
 #else
-    __sync_fetch_and_sub(&rhs1, rhs2);
+    __sync_fetch_and_add(&rhs1, rhs2);
 #endif
   }
 
@@ -2309,7 +2309,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DiffReduction<uint64_t>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 -= rhs2;
+    rhs1 += rhs2;
   }
 
   template<>
@@ -2322,11 +2322,11 @@ namespace Legion {
     unsigned long long oldval, newval = *target;
     do {
       oldval = newval;
-      newval -= rhs2;
+      newval += rhs2;
       newval = atomicCAS(target, oldval, newval);
     } while (oldval != newval);
 #else
-    __sync_fetch_and_sub(&rhs1, rhs2);
+    __sync_fetch_and_add(&rhs1, rhs2);
 #endif
   }
 
@@ -2418,7 +2418,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DiffReduction<__half>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 = rhs1 - rhs2;
+    rhs1 = rhs1 + rhs2;
   }
 
   template<>
@@ -2433,7 +2433,7 @@ namespace Legion {
     unsigned short int* ptr = (unsigned short int*)&rhs1;
     do {
       oldval = newval;
-      newval = newval - rhs2;
+      newval = newval + rhs2;
       newval = __ushort_as_half(
           atomicCAS(ptr, __half_as_ushort(oldval), __half_as_ushort(newval)));
     } while (oldval != newval);
@@ -2450,7 +2450,7 @@ namespace Legion {
       other = *((&rhs1) + 1);
       do {
         oldval = newval;
-        newval = newval - rhs2;
+        newval = newval + rhs2;
         const unsigned int result = atomicCAS(
             ptr, __hilohalf2uint(other, oldval),
             __hilohalf2uint(other, newval));
@@ -2463,7 +2463,7 @@ namespace Legion {
       other = *((&rhs1) - 1);
       do {
         oldval = newval;
-        newval = newval - rhs2;
+        newval = newval + rhs2;
         const unsigned int result = atomicCAS(
             ptr, __hilohalf2uint(oldval, other),
             __hilohalf2uint(newval, other));
@@ -2478,7 +2478,7 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval - rhs2;
+      newval = oldval + rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     // No atomic floating point operations so use compare and swap
@@ -2490,7 +2490,7 @@ namespace Legion {
       oldval.load(pointer);
       std::array<short, 2> next = oldval.as_two();
       next[offset] = __convert_float_to_halfint(
-          __convert_halfint_to_float(next[offset]) - float(rhs2));
+          __convert_halfint_to_float(next[offset]) + float(rhs2));
       newval = next;
     } while (!__sync_bool_compare_and_swap(
         (int32_t*)pointer, oldval.as_one(), newval.as_one()));
@@ -2546,7 +2546,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DiffReduction<float>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 -= rhs2;
+    rhs1 += rhs2;
   }
 
   template<>
@@ -2560,7 +2560,7 @@ namespace Legion {
     int* ptr = (int*)&rhs1;
     do {
       oldval = newval;
-      newval -= rhs2;
+      newval += rhs2;
       newval = __int_as_float(
           atomicCAS(ptr, __float_as_int(oldval), __float_as_int(newval)));
     } while (oldval != newval);
@@ -2570,7 +2570,7 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval - rhs2;
+      newval = oldval + rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     // No atomic floating point operations so use compare and swap
@@ -2578,7 +2578,7 @@ namespace Legion {
     TypePunning::Pointer<int32_t> pointer((void*)&rhs1);
     do {
       oldval.load(pointer);
-      newval = oldval.as_two() - rhs2;
+      newval = oldval.as_two() + rhs2;
     } while (!__sync_bool_compare_and_swap(
         (int32_t*)pointer, oldval.as_one(), newval.as_one()));
 #endif
@@ -2632,7 +2632,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DiffReduction<double>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 -= rhs2;
+    rhs1 += rhs2;
   }
 
   template<>
@@ -2646,7 +2646,7 @@ namespace Legion {
     unsigned long long* ptr = (unsigned long long*)&rhs1;
     do {
       oldval = newval;
-      newval -= rhs2;
+      newval += rhs2;
       newval = __ulonglong_as_double(atomicCAS(
           ptr, __double_as_ulonglong(oldval), __double_as_ulonglong(newval)));
     } while (oldval != newval);
@@ -2656,7 +2656,7 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval - rhs2;
+      newval = oldval + rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     // No atomic floating point operations so use compare and swap
@@ -2664,7 +2664,7 @@ namespace Legion {
     TypePunning::Pointer<int64_t> pointer((void*)&rhs1);
     do {
       oldval.load(pointer);
-      newval = oldval.as_two() - rhs2;
+      newval = oldval.as_two() + rhs2;
     } while (!__sync_bool_compare_and_swap(
         (int64_t*)pointer, oldval.as_one(), newval.as_one()));
 #endif
@@ -2719,7 +2719,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DiffReduction<complex<__half> >::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 -= rhs2;
+    rhs1 += rhs2;
   }
 
   template<>
@@ -2733,7 +2733,7 @@ namespace Legion {
     unsigned int* ptr = (unsigned int*)&rhs1;
     do {
       oldval = newval;
-      newval -= rhs2;
+      newval += rhs2;
       newval = __uint_as_complex(
           atomicCAS(ptr, __complex_as_uint(oldval), __complex_as_uint(newval)));
     } while (oldval != newval);
@@ -2743,14 +2743,14 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval - rhs2;
+      newval = oldval + rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     TypePunning::Alias<int32_t, complex<__half> > oldval, newval;
     TypePunning::Pointer<int32_t> pointer((void*)&rhs1);
     do {
       oldval.load(pointer);
-      newval = oldval.as_two() - rhs2;
+      newval = oldval.as_two() + rhs2;
     } while (!__sync_bool_compare_and_swap(
         (int32_t*)pointer, oldval.as_one(), newval.as_one()));
 #endif
@@ -2804,7 +2804,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DiffReduction<complex<float> >::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 -= rhs2;
+    rhs1 += rhs2;
   }
 
   template<>
@@ -2818,7 +2818,7 @@ namespace Legion {
     unsigned long long* ptr = (unsigned long long*)&rhs1;
     do {
       oldval = newval;
-      newval -= rhs2;
+      newval += rhs2;
       newval = __ulonglong_as_complex(atomicCAS(
           ptr, __complex_as_ulonglong(oldval), __complex_as_ulonglong(newval)));
     } while (oldval != newval);
@@ -2828,14 +2828,14 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval - rhs2;
+      newval = oldval + rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     TypePunning::Alias<int64_t, complex<float> > oldval, newval;
     TypePunning::Pointer<int64_t> pointer((void*)&rhs1);
     do {
       oldval.load(pointer);
-      newval = oldval.as_two() - rhs2;
+      newval = oldval.as_two() + rhs2;
     } while (!__sync_bool_compare_and_swap(
         (int64_t*)pointer, oldval.as_one(), newval.as_one()));
 #endif
@@ -4303,7 +4303,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DivReduction<int8_t>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 /= rhs2;
+    rhs1 *= rhs2;
   }
 
   template<>
@@ -4319,7 +4319,7 @@ namespace Legion {
     int newval = *ptr, oldval;
     do {
       RHS previous = __int2byte(newval, offset);
-      RHS next = previous / rhs2;
+      RHS next = previous * rhs2;
       oldval = newval;
       newval = __byte2int(newval, next, offset);
       newval = atomicCAS(ptr, oldval, newval);
@@ -4330,7 +4330,7 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     // No atomic logical operations so use compare and swap
@@ -4338,7 +4338,7 @@ namespace Legion {
     TypePunning::Pointer<RHS> pointer((void*)&rhs1);
     do {
       oldval = *pointer;
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!__sync_bool_compare_and_swap((RHS*)pointer, oldval, newval));
 #endif
 #endif
@@ -4426,7 +4426,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DivReduction<int16_t>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 /= rhs2;
+    rhs1 *= rhs2;
   }
 
   template<>
@@ -4441,7 +4441,7 @@ namespace Legion {
     unsigned short int* ptr = (unsigned short int*)&rhs1;
     do {
       oldval = newval;
-      newval /= rhs2;
+      newval *= rhs2;
       newval = __ushort_as_short(
           atomicCAS(ptr, __short_as_ushort(oldval), __short_as_ushort(newval)));
     } while (oldval != newval);
@@ -4458,7 +4458,7 @@ namespace Legion {
       other = *((&rhs1) + 1);
       do {
         oldval = newval;
-        newval /= rhs2;
+        newval *= rhs2;
         const unsigned int result = atomicCAS(
             ptr, __hiloshort2uint(other, oldval),
             __hiloshort2uint(other, newval));
@@ -4471,7 +4471,7 @@ namespace Legion {
       other = *((&rhs1) - 1);
       do {
         oldval = newval;
-        newval /= rhs2;
+        newval *= rhs2;
         const unsigned int result = atomicCAS(
             ptr, __hiloshort2uint(oldval, other),
             __hiloshort2uint(newval, other));
@@ -4486,7 +4486,7 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     // No atomic logical operations so use compare and swap
@@ -4494,7 +4494,7 @@ namespace Legion {
     TypePunning::Pointer<RHS> pointer((void*)&rhs1);
     do {
       oldval = *pointer;
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!__sync_bool_compare_and_swap((RHS*)pointer, oldval, newval));
 #endif
 #endif
@@ -4543,7 +4543,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DivReduction<int32_t>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 /= rhs2;
+    rhs1 *= rhs2;
   }
 
   template<>
@@ -4555,7 +4555,7 @@ namespace Legion {
     int oldval, newval = rhs1;
     do {
       oldval = newval;
-      newval /= rhs2;
+      newval *= rhs2;
       newval = atomicCAS(target, oldval, newval);
     } while (oldval != newval);
 #else
@@ -4564,7 +4564,7 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     // No atomic logical operations so use compare and swap
@@ -4572,7 +4572,7 @@ namespace Legion {
     TypePunning::Pointer<RHS> pointer((void*)&rhs1);
     do {
       oldval = *pointer;
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!__sync_bool_compare_and_swap((RHS*)pointer, oldval, newval));
 #endif
 #endif
@@ -4626,7 +4626,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DivReduction<int64_t>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 /= rhs2;
+    rhs1 *= rhs2;
   }
 
   template<>
@@ -4641,7 +4641,7 @@ namespace Legion {
     unsigned long long int* ptr = (unsigned long long int*)&rhs1;
     do {
       oldval = newval;
-      newval /= rhs2;
+      newval *= rhs2;
       newval = __ulonglong_as_longlong(atomicCAS(
           ptr, __longlong_as_ulonglong(oldval),
           __longlong_as_ulonglong(newval)));
@@ -4652,7 +4652,7 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     // No atomic logical operations so use compare and swap
@@ -4660,7 +4660,7 @@ namespace Legion {
     TypePunning::Pointer<RHS> pointer((void*)&rhs1);
     do {
       oldval = *pointer;
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!__sync_bool_compare_and_swap((RHS*)pointer, oldval, newval));
 #endif
 #endif
@@ -4715,7 +4715,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DivReduction<uint8_t>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 /= rhs2;
+    rhs1 *= rhs2;
   }
 
   template<>
@@ -4731,7 +4731,7 @@ namespace Legion {
     unsigned int newval = *ptr, oldval;
     do {
       RHS previous = __uint2ubyte(newval, offset);
-      RHS next = previous / rhs2;
+      RHS next = previous * rhs2;
       oldval = newval;
       newval = __ubyte2uint(newval, next, offset);
       newval = atomicCAS(ptr, oldval, newval);
@@ -4742,7 +4742,7 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     // No atomic logical operations so use compare and swap
@@ -4750,7 +4750,7 @@ namespace Legion {
     TypePunning::Pointer<RHS> pointer((void*)&rhs1);
     do {
       oldval = *pointer;
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!__sync_bool_compare_and_swap((RHS*)pointer, oldval, newval));
 #endif
 #endif
@@ -4834,7 +4834,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DivReduction<uint16_t>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 /= rhs2;
+    rhs1 *= rhs2;
   }
 
   template<>
@@ -4846,7 +4846,7 @@ namespace Legion {
     RHS newval = rhs1, oldval;
     do {
       oldval = newval;
-      newval /= rhs2;
+      newval *= rhs2;
       newval = atomicCAS(&rhs1, oldval, newval);
     } while (oldval != newval);
 #else
@@ -4862,7 +4862,7 @@ namespace Legion {
       other = *((&rhs1) + 1);
       do {
         oldval = newval;
-        newval /= rhs2;
+        newval *= rhs2;
         const unsigned int result = atomicCAS(
             ptr, __hiloushort2uint(other, oldval),
             __hiloushort2uint(other, newval));
@@ -4875,7 +4875,7 @@ namespace Legion {
       other = *((&rhs1) - 1);
       do {
         oldval = newval;
-        newval /= rhs2;
+        newval *= rhs2;
         const unsigned int result = atomicCAS(
             ptr, __hiloushort2uint(oldval, other),
             __hiloushort2uint(newval, other));
@@ -4890,7 +4890,7 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     // No atomic logical operations so use compare and swap
@@ -4898,7 +4898,7 @@ namespace Legion {
     TypePunning::Pointer<RHS> pointer((void*)&rhs1);
     do {
       oldval = *pointer;
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!__sync_bool_compare_and_swap((RHS*)pointer, oldval, newval));
 #endif
 #endif
@@ -4947,7 +4947,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DivReduction<uint32_t>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 /= rhs2;
+    rhs1 *= rhs2;
   }
 
   template<>
@@ -4959,7 +4959,7 @@ namespace Legion {
     unsigned oldval, newval = rhs1;
     do {
       oldval = newval;
-      newval /= rhs2;
+      newval *= rhs2;
       newval = atomicCAS(target, oldval, newval);
     } while (oldval != newval);
 #else
@@ -4968,7 +4968,7 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     // No atomic logical operations so use compare and swap
@@ -4976,7 +4976,7 @@ namespace Legion {
     TypePunning::Pointer<RHS> pointer((void*)&rhs1);
     do {
       oldval = *pointer;
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!__sync_bool_compare_and_swap((RHS*)pointer, oldval, newval));
 #endif
 #endif
@@ -5025,7 +5025,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DivReduction<uint64_t>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 /= rhs2;
+    rhs1 *= rhs2;
   }
 
   template<>
@@ -5037,7 +5037,7 @@ namespace Legion {
     unsigned long long oldval, newval = rhs1;
     do {
       oldval = newval;
-      newval /= rhs2;
+      newval *= rhs2;
       newval = atomicCAS(target, oldval, newval);
     } while (oldval != newval);
 #else
@@ -5046,7 +5046,7 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     // No atomic logical operations so use compare and swap
@@ -5054,7 +5054,7 @@ namespace Legion {
     TypePunning::Pointer<RHS> pointer((void*)&rhs1);
     do {
       oldval = *pointer;
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!__sync_bool_compare_and_swap((RHS*)pointer, oldval, newval));
 #endif
 #endif
@@ -5148,7 +5148,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DivReduction<__half>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 = rhs1 / rhs2;
+    rhs1 = rhs1 * rhs2;
   }
 
   template<>
@@ -5163,7 +5163,7 @@ namespace Legion {
     unsigned short int* ptr = (unsigned short int*)&rhs1;
     do {
       oldval = newval;
-      newval = newval / rhs2;
+      newval = newval * rhs2;
       newval = __ushort_as_half(
           atomicCAS(ptr, __half_as_ushort(oldval), __half_as_ushort(newval)));
     } while (oldval != newval);
@@ -5180,7 +5180,7 @@ namespace Legion {
       other = *((&rhs1) + 1);
       do {
         oldval = newval;
-        newval = newval / rhs2;
+        newval = newval * rhs2;
         const unsigned int result = atomicCAS(
             ptr, __hilohalf2uint(other, oldval),
             __hilohalf2uint(other, newval));
@@ -5193,7 +5193,7 @@ namespace Legion {
       other = *((&rhs1) - 1);
       do {
         oldval = newval;
-        newval = newval / rhs2;
+        newval = newval * rhs2;
         const unsigned int result = atomicCAS(
             ptr, __hilohalf2uint(oldval, other),
             __hilohalf2uint(newval, other));
@@ -5208,7 +5208,7 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     // No atomic floating point operations so use compare and swap
@@ -5220,7 +5220,7 @@ namespace Legion {
       oldval.load(pointer);
       std::array<short, 2> next = oldval.as_two();
       next[offset] = __convert_float_to_halfint(
-          __convert_halfint_to_float(next[offset]) / float(rhs2));
+          __convert_halfint_to_float(next[offset]) * float(rhs2));
       newval = next;
     } while (!__sync_bool_compare_and_swap(
         (int32_t*)pointer, oldval.as_one(), newval.as_one()));
@@ -5276,7 +5276,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DivReduction<float>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 /= rhs2;
+    rhs1 *= rhs2;
   }
 
   template<>
@@ -5290,7 +5290,7 @@ namespace Legion {
     int* ptr = (int*)&rhs1;
     do {
       oldval = newval;
-      newval /= rhs2;
+      newval *= rhs2;
       newval = __int_as_float(
           atomicCAS(ptr, __float_as_int(oldval), __float_as_int(newval)));
     } while (oldval != newval);
@@ -5300,7 +5300,7 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     // No atomic floating point operations so use compare and swap
@@ -5308,7 +5308,7 @@ namespace Legion {
     TypePunning::Pointer<int32_t> pointer((void*)&rhs1);
     do {
       oldval.load(pointer);
-      newval = oldval.as_two() / rhs2;
+      newval = oldval.as_two() * rhs2;
     } while (!__sync_bool_compare_and_swap(
         (int32_t*)pointer, oldval.as_one(), newval.as_one()));
 #endif
@@ -5362,7 +5362,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DivReduction<double>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 /= rhs2;
+    rhs1 *= rhs2;
   }
 
   template<>
@@ -5376,7 +5376,7 @@ namespace Legion {
     unsigned long long* ptr = (unsigned long long*)&rhs1;
     do {
       oldval = newval;
-      newval /= rhs2;
+      newval *= rhs2;
       newval = __ulonglong_as_double(atomicCAS(
           ptr, __double_as_ulonglong(oldval), __double_as_ulonglong(newval)));
     } while (oldval != newval);
@@ -5386,7 +5386,7 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     // No atomic floating point operations so use compare and swap
@@ -5394,7 +5394,7 @@ namespace Legion {
     TypePunning::Pointer<int64_t> pointer((void*)&rhs1);
     do {
       oldval.load(pointer);
-      newval = oldval.as_two() / rhs2;
+      newval = oldval.as_two() * rhs2;
     } while (!__sync_bool_compare_and_swap(
         (int64_t*)pointer, oldval.as_one(), newval.as_one()));
 #endif
@@ -5449,7 +5449,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DivReduction<complex<__half> >::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 /= rhs2;
+    rhs1 *= rhs2;
   }
 
   template<>
@@ -5463,7 +5463,7 @@ namespace Legion {
     unsigned int* ptr = (unsigned int*)&rhs1;
     do {
       oldval = newval;
-      newval /= rhs2;
+      newval *= rhs2;
       newval = __uint_as_complex(
           atomicCAS(ptr, __complex_as_uint(oldval), __complex_as_uint(newval)));
     } while (oldval != newval);
@@ -5473,14 +5473,14 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     TypePunning::Alias<int32_t, complex<__half> > oldval, newval;
     TypePunning::Pointer<int32_t> pointer((void*)&rhs1);
     do {
       oldval.load(pointer);
-      newval = oldval.as_two() / rhs2;
+      newval = oldval.as_two() * rhs2;
     } while (!__sync_bool_compare_and_swap(
         (int32_t*)pointer, oldval.as_one(), newval.as_one()));
 #endif
@@ -5534,7 +5534,7 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void DivReduction<complex<float> >::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-    rhs1 /= rhs2;
+    rhs1 *= rhs2;
   }
 
   template<>
@@ -5548,7 +5548,7 @@ namespace Legion {
     unsigned long long* ptr = (unsigned long long*)&rhs1;
     do {
       oldval = newval;
-      newval /= rhs2;
+      newval *= rhs2;
       newval = __ulonglong_as_complex(atomicCAS(
           ptr, __complex_as_ulonglong(oldval), __complex_as_ulonglong(newval)));
     } while (oldval != newval);
@@ -5558,14 +5558,14 @@ namespace Legion {
     RHS oldval = atomic.load();
     RHS newval;
     do {
-      newval = oldval / rhs2;
+      newval = oldval * rhs2;
     } while (!atomic.compare_exchange_weak(oldval, newval));
 #else
     TypePunning::Alias<int64_t, complex<float> > oldval, newval;
     TypePunning::Pointer<int64_t> pointer((void*)&rhs1);
     do {
       oldval.load(pointer);
-      newval = oldval.as_two() / rhs2;
+      newval = oldval.as_two() * rhs2;
     } while (!__sync_bool_compare_and_swap(
         (int64_t*)pointer, oldval.as_one(), newval.as_one()));
 #endif
@@ -7813,14 +7813,8 @@ namespace Legion {
   __LEGION_CUDA_HD__ inline void MinReduction<__half>::fold<true>(
       RHS& rhs1, RHS rhs2)
   {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     if (rhs2 < rhs1)
       rhs1 = rhs2;
-#else
-    if ((*reinterpret_cast<uint16_t*>(&rhs2)) <
-        (*reinterpret_cast<uint16_t*>(&rhs1)))
-      rhs1 = rhs2;
-#endif
   }
 
   template<>
