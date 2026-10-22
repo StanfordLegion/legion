@@ -364,6 +364,8 @@ namespace Legion {
         return total_shards;
       }
       virtual ContextID get_physical_tree_context(void) const override;
+      virtual bool handle_leaked_resource(
+          AddressSpaceID owner_space) const override;
     public:  // Privilege tracker methods
       virtual void receive_resources(
           uint64_t return_index,

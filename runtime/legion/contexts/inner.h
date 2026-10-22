@@ -304,6 +304,13 @@ namespace Legion {
       virtual void log_created_requirements(void) const override;
       virtual void report_leaks_and_duplicates(
           std::set<RtEvent>& preconditions) override;
+      // Whether this context is responsible for reporting and cleaning up
+      // a leaked resource owned by 'owner_space'; replicated contexts
+      // shard the clean-up across their address spaces by owner
+      virtual bool handle_leaked_resource(AddressSpaceID owner_space) const
+      {
+        return true;
+      }
     public:
       unsigned register_region_creation(
           LogicalRegion handle, bool task_local, bool output_region);

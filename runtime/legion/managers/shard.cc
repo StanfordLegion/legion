@@ -1417,7 +1417,12 @@ namespace Legion {
         else
         {
           if (original_task->is_top_level_task())
-            local_shards[0]->report_leaks_and_duplicates(commit_preconditions);
+            // Sharded clean-up of leaked resources: safe here because we
+            // are the last arrival in the commit reduction tree so every
+            // shard everywhere has committed and invalidated its region
+            // tree contexts; the events this adds transitively cover the
+            // clean-up effects of the whole tree so the commit still waits
+            broadcast_report_leaks_and_duplicates(commit_preconditions);
           else
             local_shards[0]->return_resources(
                 original_task->get_context(), commit_preconditions);
@@ -1427,6 +1432,67 @@ namespace Legion {
           original_task->trigger_children_committed(commit_precondition);
         }
       }
+    }
+
+    //--------------------------------------------------------------------------
+    void ShardManager::forward_report_leaks_to_children(
+        std::set<RtEvent>& preconditions)
+    //--------------------------------------------------------------------------
+    {
+      // Nothing to broadcast if all the shards are on our node
+      if ((collective_mapping == nullptr) || (collective_mapping->size() <= 1))
+        return;
+      std::vector<AddressSpaceID> children;
+      collective_mapping->get_children(owner_space, local_space, children);
+      for (const AddressSpaceID& child : children)
+      {
+        const RtUserEvent done = Runtime::create_rt_user_event();
+        ReplicateReportLeaks rez;
+        rez.serialize(did);
+        rez.serialize(done);
+        rez.dispatch(child);
+        preconditions.insert(done);
+      }
+    }
+
+    //--------------------------------------------------------------------------
+    void ShardManager::broadcast_report_leaks_and_duplicates(
+        std::set<RtEvent>& preconditions)
+    //--------------------------------------------------------------------------
+    {
+      legion_assert(top_level_task);
+      legion_assert(!local_shards.empty());
+      // Forward to our children first so clean-up proceeds in parallel
+      // across the tree; each child triggers its user event once the
+      // effects for its entire subtree are complete
+      forward_report_leaks_to_children(preconditions);
+      // Do our local share of the clean-up, see
+      // ReplicateContext::handle_leaked_resource for the sharding
+      local_shards[0]->report_leaks_and_duplicates(preconditions);
+    }
+
+    //--------------------------------------------------------------------------
+    void ShardManager::handle_report_leaks(RtUserEvent to_trigger)
+    //--------------------------------------------------------------------------
+    {
+      legion_assert(top_level_task);
+      legion_assert(!local_shards.empty());
+      legion_assert(to_trigger.exists());
+      // The manager and its shards are still alive here: the owner's gc
+      // reference (held by the original task) cannot be removed until the
+      // top-level task commits, which is gated on the event we trigger below
+      std::set<RtEvent> preconditions;
+      // Forward to our children first; after that it is safe to block in
+      // this handler doing our local share since this message is on the
+      // default unordered virtual channel
+      forward_report_leaks_to_children(preconditions);
+      local_shards[0]->report_leaks_and_duplicates(preconditions);
+      // Always trigger the event we were sent, even with no local work
+      if (!preconditions.empty())
+        Runtime::trigger_event(
+            to_trigger, Runtime::merge_events(preconditions));
+      else
+        Runtime::trigger_event(to_trigger);
     }
 
     //--------------------------------------------------------------------------
@@ -2738,6 +2804,19 @@ namespace Legion {
       RtEvent commit_precondition;
       derez.deserialize(commit_precondition);
       manager->trigger_task_commit(false /*local*/, commit_precondition);
+    }
+
+    //--------------------------------------------------------------------------
+    /*static*/ void ReplicateReportLeaks::handle(
+        Deserializer& derez, AddressSpaceID)
+    //--------------------------------------------------------------------------
+    {
+      DistributedID repl_id;
+      derez.deserialize(repl_id);
+      RtUserEvent to_trigger;
+      derez.deserialize(to_trigger);
+      ShardManager* manager = runtime->find_shard_manager(repl_id);
+      manager->handle_report_leaks(to_trigger);
     }
 
     //--------------------------------------------------------------------------
