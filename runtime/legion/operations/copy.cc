@@ -1201,9 +1201,9 @@ namespace Legion {
         }
         if (dst_indirect)
         {
-          // It's ok to overwrite the collective postcondition because we
-          // guarantee that they will be the same for multiple calls
-          // to exchange for the same operation
+          // A collective exchange can replace local synchronization, but a
+          // non-collective exchange must preserve any collective events
+          // already returned by the source exchange.
           RtEvent exchange_done = exchange_indirect_records(
               idx, local_precondition, local_postcondition,
               collective_precondition, collective_postcondition, trace_info,
@@ -1697,8 +1697,11 @@ namespace Legion {
         const bool sources)
     //--------------------------------------------------------------------------
     {
-      collective_pre = local_pre;
-      collective_post = local_post;
+      // Preserve collective synchronization returned by the other indirection.
+      if (!collective_pre.exists())
+        collective_pre = local_pre;
+      if (!collective_post.exists())
+        collective_post = local_post;
       records.emplace_back(IndirectRecord(req, insts, 1 /*total points*/));
       return RtEvent::NO_RT_EVENT;
     }

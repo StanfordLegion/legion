@@ -92,6 +92,8 @@ legion_cxx_tests = [
     ['test/output_requirements/output_requirements', ['-empty', '-index']],
     ['test/output_requirements/output_requirements', ['-empty', '-index', '-replicate']],
     ['test/disjoint_complete/disjoint_complete', []],
+    ['test/indirect_copy/indirect_copy', ['-ll:cpu', '4', '-lg:no_auto_tracing']],
+    ['test/indirect_copy/indirect_copy', ['-ll:cpu', '4', '-lg:no_auto_tracing', '-postcondition']],
     ['test/projection_args/projection_args', ['-ll:report_sparsity_leaks']],
     ['test/projection_args/projection_args', ['-ll:cpu', '4', '-replicate', '-ll:report_sparsity_leaks']],
     ['test/projection_args/projection_args', ['-ll:cpu', '8', '-replicate', '-ll:report_sparsity_leaks']],
