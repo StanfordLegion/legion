@@ -465,7 +465,8 @@ namespace Legion {
       for (unsigned idx = 0; idx < targets.size(); idx++)
         preconditions[idx] = init_redop_target(targets[idx]);
       std::vector<ApEvent> postconditions;
-      if (deterministic)
+      // With no sources, initialization is the only work to wait for.
+      if (deterministic || sources.empty())
       {
         for (const std::pair<const DomainPoint, FutureImpl*>& src : sources)
         {
@@ -736,7 +737,7 @@ namespace Legion {
         broadcast_events[0] = local_precondition;
         broadcast_events[1] =
             targets[1]->copy_from(local_target, this, broadcast_events[0]);
-        bool need_merge = false;
+        bool need_merge = broadcast_events[1].exists();
         for (unsigned idx = 1; idx < targets.size(); idx++)
         {
           if (targets.size() <= (2 * idx))
