@@ -1722,7 +1722,7 @@ namespace Legion {
       return issue_fill_internal(
           op, local_space, trace_info, dst_fields, fill_value, fill_size,
           fill_uid, handle, tree_id, precondition, pred_guard, unique_event,
-          collective, priority, replay, record_effect);
+          collective, record_effect, priority, replay);
     }
 
     //--------------------------------------------------------------------------

@@ -118,11 +118,19 @@ namespace Legion {
           Runtime::rename_event(last_copy);
         return last_copy;
       }
+      // We compute new preimages for every execution except recurrent
+      // replays of traces that do not mutate the indirection field. Stage 0
+      // computes them and stage 1 consumes them, so they must agree on this.
+      const bool compute_src_preimages =
+          compute_preimages && !src_indirections.empty() &&
+          (!src_indirect_immutable_for_tracing || !recurrent_replay);
+      const bool compute_dst_preimages =
+          compute_preimages && !dst_indirections.empty() &&
+          (!dst_indirect_immutable_for_tracing || !recurrent_replay);
       if (stage == 0)
       {
         RtEvent src_preimages_ready, dst_preimages_ready;
-        if (!src_indirections.empty() && compute_preimages &&
-            (!src_indirect_immutable_for_tracing || !recurrent_replay))
+        if (compute_src_preimages)
         {
           // Compute new preimages and add the to the back of the queue
           ComputePreimagesHelper helper(
@@ -136,8 +144,7 @@ namespace Legion {
           if (spy_logging_level > LIGHT_SPY_LOGGING)
             src_preimage_preconditions.emplace_back(helper.result);
         }
-        if (!dst_indirections.empty() && compute_preimages &&
-            (!dst_indirect_immutable_for_tracing || !recurrent_replay))
+        if (compute_dst_preimages)
         {
           // Compute new preimages and add them to the back of the queue
           ComputePreimagesHelper helper(
@@ -178,9 +185,12 @@ namespace Legion {
             defer.wait();
         }
       }
-      // Need to rebuild indirections in the first time through or if we
-      // are computing preimages and not doing a recurrent replay
-      if (indirections.empty() || (!recurrent_replay && compute_preimages))
+      // Need to rebuild indirections the first time through, if the previous
+      // rebuild made none because every preimage was empty, or if we computed
+      // new preimages for them in stage 0. A side without new preimages is
+      // rebuilt from its current preimages, which are never compacted then.
+      if (indirections.empty() || compute_src_preimages ||
+          compute_dst_preimages)
       {
         // Make a unique indirections identifier if necessary
         if (spy_logging_level > LIGHT_SPY_LOGGING)
@@ -200,14 +210,11 @@ namespace Legion {
         // Prune preimages if necessary
         if (!src_indirections.empty())
         {
-          if (!current_src_preimages.empty())
+          if (compute_src_preimages)
           {
             // Destroy any previous source preimage spaces
             for (DomainT<DIM, T>& preimage : current_src_preimages)
               preimage.destroy(last_copy);
-          }
-          if (compute_preimages)
-          {
             // Get the next batch of src preimages to use
             AutoLock p_lock(preimage_lock);
             legion_assert(!src_preimages.empty());
@@ -229,14 +236,11 @@ namespace Legion {
         }
         if (!dst_indirections.empty())
         {
-          if (!current_dst_preimages.empty())
+          if (compute_dst_preimages)
           {
             // Destroy any previous destination preimage spaces
             for (DomainT<DIM, T>& preimage : current_dst_preimages)
               preimage.destroy(last_copy);
-          }
-          if (compute_preimages)
-          {
             // Get the next batch of dst preimages to use
             AutoLock p_lock(preimage_lock);
             legion_assert(!dst_preimages.empty());
@@ -270,20 +274,21 @@ namespace Legion {
       if (has_empty_preimages)
       {
         // Empty copies still carry the collective and indirection ordering.
-        last_copy = Runtime::merge_events(
+        // Do not update last_copy since we did not issue a copy.
+        ApEvent result = Runtime::merge_events(
             nullptr, copy_precondition, src_indirect_precondition,
             dst_indirect_precondition);
         // Give the recorded instruction its own output event.
         if (trace_info.recording || (spy_logging_level > LIGHT_SPY_LOGGING))
-          Runtime::rename_event(last_copy);
+          Runtime::rename_event(result);
         if (spy_logging_level > LIGHT_SPY_LOGGING)
         {
           LegionSpy::log_indirect_events(
               op->get_unique_op_id(), expr->expr_id,
-              unique_indirections_identifier, copy_precondition, last_copy);
+              unique_indirections_identifier, copy_precondition, result);
           for (unsigned idx = 0; idx < src_fields.size(); idx++)
             LegionSpy::log_indirect_field(
-                last_copy, src_fields[idx].field_id,
+                result, src_fields[idx].field_id,
                 (idx < src_unique_events.size()) ? src_unique_events[idx] :
                                                    LgEvent::NO_LG_EVENT,
                 src_fields[idx].indirect_index, dst_fields[idx].field_id,
@@ -291,7 +296,7 @@ namespace Legion {
                                                    LgEvent::NO_LG_EVENT,
                 dst_fields[idx].indirect_index, dst_fields[idx].redop_id);
         }
-        return last_copy;
+        return result;
       }
       legion_assert(src_fields.size() == dst_fields.size());
       // Now that we know we're going to do this copy add any profling requests
@@ -362,14 +367,30 @@ namespace Legion {
         last_copy = Runtime::ignorefaults(last_copy);
         // Merge the preconditions into this result so they are still reflected
         // in the completion for this operation even if the operation ends up
-        // being predicated out
+        // being predicated out. With shadow indirections that includes the
+        // copies that updated the shadow instances: they are not predicated,
+        // and the individual copies that waited on them are skipped when
+        // poisoned, but they still read the indirection instance and write
+        // the shadow instances.
+        std::vector<ApEvent> preconditions;
         if (copy_precondition.exists())
+          preconditions.emplace_back(copy_precondition);
+        if (src_indirect_precondition.exists())
+          preconditions.emplace_back(src_indirect_precondition);
+        if (dst_indirect_precondition.exists())
+          preconditions.emplace_back(dst_indirect_precondition);
+        if (shadow_indirections && !individual_field_indexes.empty())
+          for (const ApEvent& pre : indirection_preconditions)
+            if (pre.exists())
+              preconditions.emplace_back(pre);
+        const ApEvent precondition =
+            Runtime::merge_events(nullptr, preconditions);
+        if (precondition.exists())
         {
           if (last_copy.exists())
-            last_copy =
-                Runtime::merge_events(nullptr, last_copy, copy_precondition);
+            last_copy = Runtime::merge_events(nullptr, last_copy, precondition);
           else
-            last_copy = copy_precondition;
+            last_copy = precondition;
         }
       }
       if (spy_logging_level > LIGHT_SPY_LOGGING)
@@ -802,6 +823,16 @@ namespace Legion {
       {
         std::vector<DomainT<D1, T1> >& preimages =
             source ? current_src_preimages : current_dst_preimages;
+        // Preimages are only compacted below when we make indirections
+        legion_assert(preimages.size() == indirect_records.size());
+        // No copy reads a side's preimages unless they were compacted for
+        // individual copies (a gather or a scatter), and such a side is only
+        // rebuilt with new preimages. Any other side comes back here with the
+        // preimages it tightened last time, on which a precise tighten() (the
+        // default) is idempotent: dense stays dense, sparse keeps its
+        // sparsity map, and empty is already make_empty(). So the destroy()
+        // calls below, which do not wait, only free the sparsity maps of new
+        // preimages, which nothing has used yet.
         for (unsigned idx = 0; idx < preimages.size(); idx++)
         {
           DomainT<D1, T1>& preimage = preimages[idx];
@@ -834,7 +865,13 @@ namespace Legion {
       // Legion Spy doesn't understand preimages, so go through and build
       // indirections for everything even if we are empty
       if (nonempty_indexes.empty() && (spy_logging_level <= LIGHT_SPY_LOGGING))
+      {
+        // None of the old shadow instances are needed anymore
+        for (const std::pair<const Memory, ShadowInstance>& shadow_entry :
+             old_shadows)
+          shadow_entry.second.instance.destroy(last_copy);
         return true;
+      }
       const unsigned base_offset = indirections.size();
       if (compute_preimages && (spy_logging_level <= LIGHT_SPY_LOGGING) &&
           (source ? dst_indirections.empty() : src_indirections.empty()))
@@ -969,9 +1006,8 @@ namespace Legion {
                       legion_assert(memory_finder != indirect_memories.end());
                       ApEvent ready = update_shadow_indirection(
                           shadow, unique_event, indirection_event,
-                          (memory_finder->second == nonempty_index) ?
-                              new_preimages[idx] :
-                              copy_domain,
+                          (memory_finder->second == idx) ? new_preimages[idx] :
+                                                           copy_domain,
                           op,
                           is_range_indirection ? sizeof(Rect<D2, T2>) :
                                                  sizeof(Point<D2, T2>),
@@ -995,9 +1031,8 @@ namespace Legion {
                     ApEvent ready = update_shadow_indirection(
                         finder->second.instance, finder->second.unique_event,
                         indirection_event,
-                        (memory_finder->second == nonempty_index) ?
-                            new_preimages[idx] :
-                            copy_domain,
+                        (memory_finder->second == idx) ? new_preimages[idx] :
+                                                         copy_domain,
                         op,
                         is_range_indirection ? sizeof(Rect<D2, T2>) :
                                                sizeof(Point<D2, T2>),
