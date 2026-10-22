@@ -424,6 +424,11 @@ namespace Legion {
     void CopyAcrossUnstructuredT<DIM, T>::release_shadow_instances(void)
     //--------------------------------------------------------------------------
     {
+      // Replay instructions have finished issuing, but deferred stage 1 can
+      // still be rebuilding the shadows and updating last_copy.
+      if (shadow_indirections && prev_done.exists() &&
+          !prev_done.has_triggered())
+        prev_done.wait();
       for (const std::pair<const Memory, ShadowInstance>& shadow_entry :
            shadow_instances)
         shadow_entry.second.instance.destroy(last_copy);
