@@ -133,6 +133,11 @@ public:
       MapTaskOutput& output) override
   {
     DefaultMapper::map_task(ctx, task, input, output);
+    // Keep the top-level task and producers on their selected processors so
+    // polling cannot prevent the top-level task from resuming to issue the copy.
+    if (task.task_id == TOP_TASK_ID || task.task_id == POINTER_TASK_ID ||
+        task.task_id == WRITE_TASK_ID)
+      output.target_procs.assign(1, task.target_proc);
     if (task.task_id != RELEASE_TASK_ID)
       return;
     const Arguments& args = *static_cast<const Arguments*>(task.args);
