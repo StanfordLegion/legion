@@ -421,7 +421,7 @@ namespace Legion {
       RezCheck z(rez);
       // Preamble used in TaskOp::unpack
       rez.serialize(points_to_send.size());
-      pack_multi_task(rez, target);
+      pack_multi_task(rez, target, points_to_send);
       rez.serialize(index_owner);
       rez.serialize(remote_unique_id);
       parent_ctx->pack_inner_context(rez);
