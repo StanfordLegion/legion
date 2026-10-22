@@ -118,11 +118,19 @@ namespace Legion {
           Runtime::rename_event(last_copy);
         return last_copy;
       }
+      // We compute new preimages for every execution except recurrent
+      // replays of traces that do not mutate the indirection field. Stage 0
+      // computes them and stage 1 consumes them, so they must agree on this.
+      const bool compute_src_preimages =
+          compute_preimages && !src_indirections.empty() &&
+          (!src_indirect_immutable_for_tracing || !recurrent_replay);
+      const bool compute_dst_preimages =
+          compute_preimages && !dst_indirections.empty() &&
+          (!dst_indirect_immutable_for_tracing || !recurrent_replay);
       if (stage == 0)
       {
         RtEvent src_preimages_ready, dst_preimages_ready;
-        if (!src_indirections.empty() && compute_preimages &&
-            (!src_indirect_immutable_for_tracing || !recurrent_replay))
+        if (compute_src_preimages)
         {
           // Compute new preimages and add the to the back of the queue
           ComputePreimagesHelper helper(
@@ -136,8 +144,7 @@ namespace Legion {
           if (spy_logging_level > LIGHT_SPY_LOGGING)
             src_preimage_preconditions.emplace_back(helper.result);
         }
-        if (!dst_indirections.empty() && compute_preimages &&
-            (!dst_indirect_immutable_for_tracing || !recurrent_replay))
+        if (compute_dst_preimages)
         {
           // Compute new preimages and add them to the back of the queue
           ComputePreimagesHelper helper(
@@ -178,9 +185,12 @@ namespace Legion {
             defer.wait();
         }
       }
-      // Need to rebuild indirections in the first time through or if we
-      // are computing preimages and not doing a recurrent replay
-      if (indirections.empty() || (!recurrent_replay && compute_preimages))
+      // Need to rebuild indirections the first time through, if the previous
+      // rebuild made none because every preimage was empty, or if we computed
+      // new preimages for them in stage 0. A side without new preimages is
+      // rebuilt from its current preimages, which are never compacted then.
+      if (indirections.empty() || compute_src_preimages ||
+          compute_dst_preimages)
       {
         // Make a unique indirections identifier if necessary
         if (spy_logging_level > LIGHT_SPY_LOGGING)
@@ -200,14 +210,11 @@ namespace Legion {
         // Prune preimages if necessary
         if (!src_indirections.empty())
         {
-          if (!current_src_preimages.empty())
+          if (compute_src_preimages)
           {
             // Destroy any previous source preimage spaces
             for (DomainT<DIM, T>& preimage : current_src_preimages)
               preimage.destroy(last_copy);
-          }
-          if (compute_preimages)
-          {
             // Get the next batch of src preimages to use
             AutoLock p_lock(preimage_lock);
             legion_assert(!src_preimages.empty());
@@ -229,14 +236,11 @@ namespace Legion {
         }
         if (!dst_indirections.empty())
         {
-          if (!current_dst_preimages.empty())
+          if (compute_dst_preimages)
           {
             // Destroy any previous destination preimage spaces
             for (DomainT<DIM, T>& preimage : current_dst_preimages)
               preimage.destroy(last_copy);
-          }
-          if (compute_preimages)
-          {
             // Get the next batch of dst preimages to use
             AutoLock p_lock(preimage_lock);
             legion_assert(!dst_preimages.empty());
@@ -805,6 +809,16 @@ namespace Legion {
       {
         std::vector<DomainT<D1, T1> >& preimages =
             source ? current_src_preimages : current_dst_preimages;
+        // Preimages are only compacted below when we make indirections
+        legion_assert(preimages.size() == indirect_records.size());
+        // No copy reads a side's preimages unless they were compacted for
+        // individual copies (a gather or a scatter), and such a side is only
+        // rebuilt with new preimages. Any other side comes back here with the
+        // preimages it tightened last time, on which a precise tighten() (the
+        // default) is idempotent: dense stays dense, sparse keeps its
+        // sparsity map, and empty is already make_empty(). So the destroy()
+        // calls below, which do not wait, only free the sparsity maps of new
+        // preimages, which nothing has used yet.
         for (unsigned idx = 0; idx < preimages.size(); idx++)
         {
           DomainT<D1, T1>& preimage = preimages[idx];
