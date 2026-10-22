@@ -865,12 +865,13 @@ namespace Legion {
       {
         if (track_events && !summary_event.exists())
           summary_event = Runtime::create_ap_user_event(&trace_info);
+        const ApEvent summary = summary_event;
         CopyFillAggregation args(
             this, trace_info, precondition, manage_dst_events,
             restricted_output, stage, dst_events);
         runtime->issue_runtime_meta_task(
             args, LG_THROUGHPUT_DEFERRED_PRIORITY, guard_precondition);
-        return summary_event;
+        return summary;
       }
       legion_assert(
           !guard_precondition.exists() || guard_precondition.has_triggered());
@@ -936,12 +937,17 @@ namespace Legion {
               // with the copies from the previous stage then we need to
               // defer launching those copies until the previous ones have
               // run and registered all of their users
+              // This can be the first deferral, so create an event for the
+              // caller to track all copies and reductions in this aggregator.
+              if (track_events && !summary_event.exists())
+                summary_event = Runtime::create_ap_user_event(&trace_info);
+              const ApEvent summary = summary_event;
               CopyFillAggregation args(
                   this, trace_info, precondition, manage_dst_events,
                   restricted_output, idx, dst_events);
               runtime->issue_runtime_meta_task(
                   args, LG_THROUGHPUT_DEFERRED_PRIORITY, stage_pre);
-              return summary_event;
+              return summary;
             }
           }
           perform_updates(
