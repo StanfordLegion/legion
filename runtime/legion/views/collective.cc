@@ -882,6 +882,12 @@ namespace Legion {
             copy_done = ApUserEvent::NO_AP_USER_EVENT;
           }
         }
+        else if (all_done.exists() && (reduction_op_id > 0))
+        {
+          // A reducecast's source user covers all of its destination copies.
+          Runtime::trigger_event(
+              all_done, copy_done, trace_info, applied_events);
+        }
         const UniqueInst src_inst(source_view);
         if (origin != local_space)
         {
@@ -3428,7 +3434,7 @@ namespace Legion {
               copy_expression, match_space, op_id, index, recorded_events,
               local_info.recording, runtime->address_space);
           if (all_bar.exists() || all_done.exists())
-            done_events.emplace_back(all_done);
+            done_events.emplace_back(read_done);
         }
       }
       if (all_bar.exists())
@@ -4567,6 +4573,9 @@ namespace Legion {
       ApBarrier all_bar;
       ShardID owner_shard = 0;
       std::vector<ApEvent> all_done_events;
+      // There might be no broadcast copies to carry the reduction completion.
+      if (all_done.exists() && reduced.exists())
+        all_done_events.emplace_back(reduced);
       if (!children.empty() || (local_views.size() > 1))
       {
         ApEvent broadcast_pre = local_view->find_copy_preconditions(

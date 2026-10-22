@@ -1524,6 +1524,9 @@ namespace Legion {
         instance_events[0] = local_view->find_copy_preconditions(
             false /*reading*/, 0 /*redop*/, copy_mask, copy_expression, op_id,
             index, applied_events, trace_info);
+        if (precondition.exists())
+          instance_events[0] = Runtime::merge_events(
+              &trace_info, instance_events[0], precondition);
         local_view->find_field_reservations(copy_mask, reservations.front());
         PhysicalManager* local_manager = local_view->get_manager();
         local_manager->compute_copy_offsets(copy_mask, local_fields.front());
