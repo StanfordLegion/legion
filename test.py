@@ -103,6 +103,12 @@ legion_cxx_tests = [
     ['test/ctrl_repl_safety/ctrl_repl_safety', [':1:1', '-ll:cpu', '4', '-lg:safe_ctrlrepl', '1']],
     ['test/mapper/mapper', []],
     ['test/auto_tracing/auto_tracing', ['-level', 'auto_trace=2']],
+    ['test/empty_preimage/empty_preimage', ['-ll:cpu', '3', '-kind', 'gather', '-mode', 'empty']],
+    ['test/empty_preimage/empty_preimage', ['-ll:cpu', '3', '-kind', 'scatter', '-mode', 'empty']],
+    ['test/empty_preimage/empty_preimage', ['-ll:cpu', '3', '-kind', 'copy', '-mode', 'empty']],
+    ['test/empty_preimage/empty_preimage', ['-ll:cpu', '3', '-kind', 'gather', '-mode', 'alt']],
+    ['test/empty_preimage/empty_preimage', ['-ll:cpu', '3', '-kind', 'disjoint', '-pdelay', '20']],
+    ['test/empty_preimage/empty_preimage', ['-ll:cpu', '3', '-kind', 'disjoint', '-pdelay', '20', '-trace', '0']],
 ]
 
 legion_cxx_prof_tests = [
