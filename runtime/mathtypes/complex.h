@@ -38,6 +38,12 @@
 // cuda 12 (https://github.com/StanfordLegion/legion/issues/1469#)
 // TODO: remove it once the bug is fixed in the future release of cuda.
 #include <cuda_runtime.h>
+// Starting with CCCL 3 (CUDA 13), libcudacxx includes cuda_fp16.h even in
+// host-only compilations, which conflicts with the host __half type that
+// half.h defines when not compiling with nvcc.
+#if !defined(__CUDACC__) && !defined(CCCL_DISABLE_FP16_SUPPORT)
+#define CCCL_DISABLE_FP16_SUPPORT
+#endif
 #include <cuda/std/complex>
 #define COMPLEX_NAMESPACE cuda::std
 #endif

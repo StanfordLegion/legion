@@ -48,7 +48,7 @@ void initialize_gpu_array(double *ptr, size_t size)
 }
 
 // Make the saxpy functor
-struct SaxpyFunctor : public thrust::binary_function<double,double,double> {
+struct SaxpyFunctor {
   const double alpha;
 
   __host__ __device__
