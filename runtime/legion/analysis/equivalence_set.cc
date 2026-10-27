@@ -2783,10 +2783,16 @@ namespace Legion {
       }
       if (mapping == nullptr)
       {
-        legion_assert(source != local_space);
-        // We're just chasing the logical owner at this point
+        // We're just chasing the logical owner at this point. The chase can
+        // come back to the node that sent it (source == local_space): the
+        // owner does not know about pending replicated owner states, so it
+        // can migrate the set while the chase is in flight. If we are now
+        // the owner, make_owner has already answered our children, so drop
+        // it; otherwise keep chasing as for any other stale pointer.
         if (is_logical_owner())
         {
+          if (source == local_space)
+            return false;
           EquivalenceSetReplicationResponse rez;
           {
             RezCheck z(rez);
