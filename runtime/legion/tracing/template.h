@@ -210,17 +210,36 @@ namespace Legion {
       struct TransitiveReductionState {
       public:
         TransitiveReductionState(RtUserEvent d)
-          : stage(0), iteration(0), num_chains(0), pos(-1), done(d)
+          : stage(0), iteration(0), window_start(0), edge(0), done(d)
         { }
       public:
         std::vector<unsigned> topo_order, inv_topo_order;
-        std::vector<unsigned> remaining_edges, chain_indices;
+        std::vector<unsigned> remaining_edges;
         std::vector<std::vector<unsigned> > incoming, outgoing;
         std::vector<std::vector<unsigned> > incoming_reduced;
-        std::vector<std::vector<int> > all_chain_frontiers;
         std::map<TraceLocalID, ReplayMapping*> replay_insts;
-        unsigned stage, iteration, num_chains;
-        int pos;
+        // For the searches of the third stage, by position in 'topo_order':
+        // the position of the node whose failed searches last visited each
+        // node and of the node that last kept it as a predecessor (stamps,
+        // so that we never have to clear them)
+        std::vector<unsigned> visited, kept;
+        // For the fourth stage: the positions of the nodes left to it (the
+        // "targets") in topological order, and the position of the earliest
+        // predecessor of each of them
+        std::vector<unsigned> targets, target_lows;
+        // The bitsets of the sweeps of the fourth stage and, for each of
+        // them, the end of the window that last wrote it (0 if none), both
+        // indexed by the distance of the node from the last target of the
+        // window; nodes that reach none of the targets of a window get no
+        // bitset in it
+        std::vector<uint64_t> bitsets;
+        std::vector<unsigned> bitset_stamps;
+        unsigned stage, iteration;
+        // The current window of the fourth stage starts at 'window_start'
+        // in 'targets'; 'iteration' is then the distance from its last
+        // target of the node at which the sweep resumes and 'edge' the
+        // number of edges of that node it already scanned over both passes
+        unsigned window_start, edge;
         const RtUserEvent done;
       };
     public:
