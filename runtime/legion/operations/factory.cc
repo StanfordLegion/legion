@@ -219,6 +219,15 @@ namespace Legion {
 
     //--------------------------------------------------------------------------
     template<>
+    ApEvent Memoizable<FrameOp>::compute_sync_precondition(
+        const TraceInfo& trace_info) const
+    //--------------------------------------------------------------------------
+    {
+      return this->execution_fence_event;
+    }
+
+    //--------------------------------------------------------------------------
+    template<>
     ApEvent Memoizable<ReplAllReduceOp>::compute_sync_precondition(
         const TraceInfo& trace_info) const
     //--------------------------------------------------------------------------
@@ -248,7 +257,7 @@ namespace Legion {
         IndexCopyOp, Memoizable<Predicated<IndexCopyOp> > >;
     template class OperationFactory<PointCopyOp, Memoizable<PointCopyOp> >;
     template class OperationFactory<FenceOp, Memoizable<FenceOp> >;
-    template class OperationFactory<FrameOp>;
+    template class OperationFactory<FrameOp, Memoizable<FrameOp> >;
     template class OperationFactory<CreationOp>;
     template class OperationFactory<DeletionOp>;
     template class OperationFactory<MergeCloseOp>;

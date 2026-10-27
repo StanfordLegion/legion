@@ -45,6 +45,7 @@ namespace Legion {
       virtual OpKind get_operation_kind(void) const override;
     public:
       virtual void trigger_mapping(void) override;
+      virtual void trigger_replay(void) override;
       virtual void trigger_commit(void) override;
     };
 
