@@ -1179,6 +1179,7 @@ namespace Legion {
             finder->second.processors.find(target);
         if (proc_finder != finder->second.processors.end())
           report_concurrent_mapping_failure(target, point, proc_finder->second);
+        finder->second.processors[target] = point;
         legion_assert(concurrent_points < points.size());
         if (++concurrent_points == points.size())
           send_rendezvous_concurrent_mapped();
@@ -1198,11 +1199,11 @@ namespace Legion {
       {
         RezCheck z(rez);
         rez.serialize(index_owner);
-        // Count how many colors have "interesting" results
+        // Count the colors whose processor mappings will be serialized below
         size_t num_colors = 0;
         for (const std::pair<const Color, ConcurrentGroup>& group :
              concurrent_groups)
-          if (!group.second.preconditions.empty())
+          if (!group.second.processors.empty())
             num_colors++;
         rez.serialize(num_colors);
         for (const std::pair<const Color, ConcurrentGroup>& group :
