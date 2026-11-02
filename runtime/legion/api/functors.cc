@@ -908,9 +908,6 @@ namespace Legion {
                 req.region, static_cast<Task*>(point_task), index, result);
             point_task->set_projection_result(index, result);
 
-            if (pointwise_dependences != nullptr)
-              pointwise_regions.emplace_back(result);
-
             if (find_dependences)
             {
               pointwise_regions.emplace_back(result);

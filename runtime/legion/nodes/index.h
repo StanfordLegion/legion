@@ -1498,9 +1498,6 @@ namespace Legion {
       ApEvent create_by_difference(
           Operation* op, IndexPartNode* left, IndexPartNode* right);
       ApEvent create_by_restriction(const void* transform, const void* extent);
-      ApEvent create_by_domain(
-          const std::map<DomainPoint, FutureImpl*>& futures,
-          const Domain& future_map_domain);
     public:
       bool intersects_with(IndexSpaceNode* other, bool compute = true);
       bool intersects_with(IndexPartNode* other, bool compute = true);
