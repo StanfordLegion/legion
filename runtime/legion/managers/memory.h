@@ -85,6 +85,12 @@ namespace Legion {
         PhysicalInstance instance;
       };
     public:
+      struct BackingInstance {
+        // Cache the size since finalization can precede allocation readiness.
+        size_t size;
+        RtEvent use_event;
+        LgEvent unique_event;
+      };
       ConcretePool(
           PhysicalInstance instance, size_t size, size_t alignment,
           RtEvent use_event, LgEvent unique_event, MemoryManager* manager);
@@ -136,9 +142,7 @@ namespace Legion {
       std::vector<Range> ranges;
       // Each external instance has a range that it corresponds to
       std::map<PhysicalInstance, unsigned> allocated;
-      // Each backing instance has a start range and use event
-      std::map<PhysicalInstance, std::pair<RtEvent, LgEvent> >
-          backing_instances;
+      std::map<PhysicalInstance, BackingInstance> backing_instances;
       // Instances that are freed with event preconditions
       std::map<unsigned, RtEvent> pending_frees;
       // Free lists associated with a specific sizes by powers of 2
@@ -449,7 +453,7 @@ namespace Legion {
           const PoolBounds& bounds, RtEvent* safe_for_unbounded_pools);
       void release_concrete_pool(
           RtEvent done,
-          const std::map<PhysicalInstance, std::pair<RtEvent, LgEvent> >&
+          const std::map<PhysicalInstance, ConcretePool::BackingInstance>&
               backing_instances);
       void release_unbound_pool(void);
       uint64_t order_collective_unbounded_pools(SingleTask* task);
