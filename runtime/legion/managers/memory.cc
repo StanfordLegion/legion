@@ -129,8 +129,7 @@ namespace Legion {
       legion_assert(inst.exists() == (remain > 0));
       // Might not have an instance if this is a zero-sized pool
       if (inst.exists())
-        backing_instances.emplace(
-            std::make_pair(inst, std::make_pair(use, unique)));
+        backing_instances.emplace(inst, BackingInstance{remain, use, unique});
     }
 
     //--------------------------------------------------------------------------
@@ -148,7 +147,7 @@ namespace Legion {
       if (backing_instances.empty())
         return ApEvent::NO_AP_EVENT;
       legion_assert(backing_instances.size() == 1);
-      return ApEvent(backing_instances.begin()->second.first);
+      return ApEvent(backing_instances.begin()->second.use_event);
     }
 
     //--------------------------------------------------------------------------
@@ -274,7 +273,7 @@ namespace Legion {
         // a normal Realm instance we can use that memory
         use_event = RtEvent(PhysicalInstance::create_external_instance(
             instance, manager->memory, layout, *external_resource,
-            empty_requests, backing_instances[range.instance].first));
+            empty_requests, backing_instances[range.instance].use_event));
         // Free up the external resource that Realm created which is
         // bad for other reasons but necessary to avoid leaks
         delete external_resource;
@@ -393,11 +392,11 @@ namespace Legion {
         const Range& range = ranges[finder->second];
         // Free up the back instance since we know that we're not
         // going to bother recycling this memory since we're released
-        std::map<PhysicalInstance, std::pair<RtEvent, LgEvent>>::iterator
-            backing_finder = backing_instances.find(range.instance);
+        std::map<PhysicalInstance, BackingInstance>::iterator backing_finder =
+            backing_instances.find(range.instance);
         legion_assert(backing_finder != backing_instances.end());
-        backing_finder->first.destroy(
-            Runtime::merge_events(backing_finder->second.first, precondition));
+        backing_finder->first.destroy(Runtime::merge_events(
+            backing_finder->second.use_event, precondition));
         backing_instances.erase(backing_finder);
       }
       else if (finder->second != SENTINEL)
@@ -425,9 +424,9 @@ namespace Legion {
         if (!backing_instances.empty())
         {
           legion_assert(backing_instances.size() == 1);
-          std::map<PhysicalInstance, std::pair<RtEvent, LgEvent>>::
-              const_iterator it = backing_instances.begin();
-          legion_assert(it->second.first.has_triggered());
+          std::map<PhysicalInstance, BackingInstance>::const_iterator it =
+              backing_instances.begin();
+          legion_assert(it->second.use_event.has_triggered());
           // If we're on the local node for the instance then set up the ranges
           const void* base = it->first.pointer_untyped(0, 0);
           if (base != NULL)
@@ -787,7 +786,7 @@ namespace Legion {
         current = current_range.next;
       }
       // Perform instance redistricting to create all the new instances
-      std::map<PhysicalInstance, std::pair<RtEvent, LgEvent>>::iterator finder =
+      std::map<PhysicalInstance, BackingInstance>::iterator finder =
           backing_instances.find(range->instance);
       legion_assert(finder != backing_instances.end());
       RtEvent result;
@@ -862,21 +861,23 @@ namespace Legion {
         std::vector<PhysicalInstance> extra_instances(extra_layouts.size());
         result = RtEvent(range->instance.redistrict(
             &extra_instances.front(), &extra_layouts.front(),
-            extra_layouts.size(), &requests.front(), finder->second.first));
+            extra_layouts.size(), &requests.front(), finder->second.use_event));
         // Report the profiling info if necessary
         if (result.exists() && (implicit_profiler != NULL))
         {
           for (unsigned idx = 0; idx < extra_unique_events.size(); idx++)
             implicit_profiler->record_instance_redistrict(
-                result, finder->second.second, extra_unique_events[idx],
-                finder->second.first);
+                result, finder->second.unique_event, extra_unique_events[idx],
+                finder->second.use_event);
         }
         if (prev_index != index)
         {
           // Update all the previous ranges with the new backing instance
-          backing_instances.emplace(std::make_pair(
+          backing_instances.emplace(
               extra_instances.front(),
-              std::make_pair(result, extra_unique_events.front())));
+              BackingInstance{
+                  extra_layouts.front()->bytes_used, result,
+                  extra_unique_events.front()});
           while (prev_index != index)
           {
             Range& prev_range = ranges[prev_index];
@@ -897,9 +898,10 @@ namespace Legion {
         if (next_index != index)
         {
           // Update all the next ranges with the new backing instance
-          backing_instances.emplace(std::make_pair(
-              extra_instances.back(),
-              std::make_pair(result, extra_unique_events.back())));
+          backing_instances.emplace(
+              extra_instances.back(), BackingInstance{
+                                          extra_layouts.back()->bytes_used,
+                                          result, extra_unique_events.back()});
           while (next_index != index)
           {
             Range& next_range = ranges[next_index];
@@ -937,14 +939,14 @@ namespace Legion {
         }
         result = RtEvent(range->instance.redistrict(
             results, layouts, num_results, &requests.front(),
-            finder->second.first));
+            finder->second.use_event));
         // Report the profiling info if necessary
         if (result.exists() && (implicit_profiler != NULL))
         {
           for (unsigned idx = 0; idx < num_results; idx++)
             implicit_profiler->record_instance_redistrict(
-                result, finder->second.second, unique_events[idx],
-                finder->second.first);
+                result, finder->second.unique_event, unique_events[idx],
+                finder->second.use_event);
         }
         // Nothing to update here since we're just going to leave the
         // existing range in place as though it is allocated and it
@@ -981,8 +983,7 @@ namespace Legion {
         pending_frees.clear();
         // Iterate over all the existing allocations and escape their ranges
         // and replace their backing stores with the escaped instances
-        std::map<PhysicalInstance, std::pair<RtEvent, LgEvent>>
-            new_backing_instances;
+        std::map<PhysicalInstance, BackingInstance> new_backing_instances;
         for (const std::pair<const PhysicalInstance, unsigned>& entry :
              allocated)
         {
@@ -996,19 +997,18 @@ namespace Legion {
           const RtEvent ready = escape_range(
               entry.second, 1 /*num results*/, &backing_instance, &unique_event,
               &layout, creator);
-          new_backing_instances.emplace(std::make_pair(
-              backing_instance, std::make_pair(ready, unique_event)));
+          new_backing_instances.emplace(
+              backing_instance,
+              BackingInstance{layout->bytes_used, ready, unique_event});
           Range& range = ranges[entry.second];
           range.instance = backing_instance;
         }
         // Then go through and delete the remaining backing stores
-        for (const std::pair<
-                 const PhysicalInstance, std::pair<RtEvent, LgEvent>>& entry :
+        for (const std::pair<const PhysicalInstance, BackingInstance>& entry :
              backing_instances)
         {
-          manager->update_remaining_capacity(
-              entry.first.get_layout()->bytes_used);
-          entry.first.destroy(entry.second.first);
+          manager->update_remaining_capacity(entry.second.size);
+          entry.first.destroy(entry.second.use_event);
         }
         // Now the only remaining backing instances are the ones we made
         backing_instances.swap(new_backing_instances);
@@ -1178,11 +1178,13 @@ namespace Legion {
       if (!backing_instances.empty())
       {
         legion_assert(backing_instances.size() == 1);
-        std::map<PhysicalInstance, std::pair<RtEvent, LgEvent>>::const_iterator
-            finder = backing_instances.begin();
+        std::map<PhysicalInstance, BackingInstance>::const_iterator finder =
+            backing_instances.begin();
+        // The serialized pool size also initializes the backing size on unpack.
+        legion_assert(finder->second.size == remaining_bytes);
         rez.serialize(finder->first);
-        rez.serialize(finder->second.first);
-        rez.serialize(finder->second.second);
+        rez.serialize(finder->second.use_event);
+        rez.serialize(finder->second.unique_event);
       }
       else
       {
@@ -4769,7 +4771,7 @@ namespace Legion {
     //--------------------------------------------------------------------------
     void MemoryManager::release_concrete_pool(
         RtEvent done,
-        const std::map<PhysicalInstance, std::pair<RtEvent, LgEvent>>&
+        const std::map<PhysicalInstance, ConcretePool::BackingInstance>&
             backing_instances)
     //--------------------------------------------------------------------------
     {
@@ -4777,13 +4779,14 @@ namespace Legion {
       {
         // Iterate over all the remaining backing stores delete them
         // once the done event is triggered
+        // A deferred allocation need not have valid metadata yet.
         size_t total_size = 0;
         for (const std::pair<
-                 const PhysicalInstance, std::pair<RtEvent, LgEvent>>& it :
+                 const PhysicalInstance, ConcretePool::BackingInstance>& it :
              backing_instances)
         {
-          total_size += it.first.get_layout()->bytes_used;
-          it.first.destroy(Runtime::merge_events(it.second.first, done));
+          total_size += it.second.size;
+          it.first.destroy(Runtime::merge_events(it.second.use_event, done));
         }
         update_remaining_capacity(total_size);
       }
@@ -4797,11 +4800,12 @@ namespace Legion {
           rez.serialize<bool>(true);  // concrete
           rez.serialize<size_t>(backing_instances.size());
           for (const std::pair<
-                   const PhysicalInstance, std::pair<RtEvent, LgEvent>>& it :
+                   const PhysicalInstance, ConcretePool::BackingInstance>& it :
                backing_instances)
           {
             rez.serialize(it.first);
-            rez.serialize(Runtime::merge_events(it.second.first, done));
+            rez.serialize(it.second.size);
+            rez.serialize(Runtime::merge_events(it.second.use_event, done));
           }
         }
         rez.dispatch(owner_space);
@@ -4954,7 +4958,9 @@ namespace Legion {
         {
           PhysicalInstance instance;
           derez.deserialize(instance);
-          total_size += instance.get_layout()->bytes_used;
+          size_t size;
+          derez.deserialize(size);
+          total_size += size;
           RtEvent done;
           derez.deserialize(done);
           instance.destroy(done);
