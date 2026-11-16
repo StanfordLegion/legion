@@ -903,6 +903,7 @@ namespace Legion {
             error << static_cast<const char*>(name) << " (FieldID: " << field_id
                   << ")";
           }
+          error.raise();
         }
         if (!unacquired.empty())
         {
