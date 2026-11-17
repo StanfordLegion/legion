@@ -14,6 +14,7 @@
  */
 
 #include <sys/wait.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <optional>
 #include <fstream>
@@ -33,6 +34,10 @@ enum TaskIDs {
 enum FieldIDs {
   FID_DATA,
 };
+
+// Write end of the pipe the child process uses to tell the parent which
+// node it is (see main)
+static int node_id_pipe = -1;
 
 class InlineTracingMapper : public DefaultMapper {
 public:
@@ -56,6 +61,16 @@ public:
   {
     for (Processor proc: local_procs)
       rt->replace_default_mapper(new InlineTracingMapper(m, rt, proc), proc);
+    // Tell the parent process which node we are so that it can find the
+    // log file that this process writes
+    if ((node_id_pipe >= 0) && !local_procs.empty())
+    {
+      const AddressSpace node = local_procs.begin()->address_space();
+      if (write(node_id_pipe, &node, sizeof(node)) != (ssize_t)sizeof(node))
+        perror("write node ID to parent");
+      close(node_id_pipe);
+      node_id_pipe = -1;
+    }
   }
 };
 
@@ -129,8 +144,25 @@ void top_level_task(const Task *task,
 
 int main(int argc, char **argv)
 {
+  // The child reports its node ID to the parent through this pipe
+  int pipe_fds[2];
+  if (pipe(pipe_fds) != 0)
+  {
+    perror("pipe");
+    return 1;
+  }
+  // Don't leak the pipe into any programs the child might exec
+  fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC);
+  fcntl(pipe_fds[1], F_SETFD, FD_CLOEXEC);
   pid_t child = fork();
+  if (child < 0)
+  {
+    perror("fork");
+    return 1;
+  }
   if (child == 0) {
+    close(pipe_fds[0]);
+    node_id_pipe = pipe_fds[1];
     // Run legion in the child process
     {
       TaskVariantRegistrar registrar(TOP_LEVEL_TASK_ID, "top_level");
@@ -148,6 +180,8 @@ int main(int argc, char **argv)
     Runtime::add_registration_callback(InlineTracingMapper::register_my_mapper);
     return Runtime::start(argc, argv);
   } else {
+    // Close our copy of the write end so the read below can't block
+    close(pipe_fds[1]);
     // The parent process checks the output of the logfile
     // Find the name of the logfile to check
     std::optional<int> file_index;
@@ -173,19 +207,34 @@ int main(int argc, char **argv)
       printf("Missing logfile in command line arguments\n");
       return 1;
     }
-    std::string filename(argv[*file_index]);
-    // Check if there is a '%' in the file name, if so replace it
-    // with '0'. We only need to check on this on node zero anyway
-    // as tracing will be the same across all nodes with control replication.
-    for (unsigned idx = 0; idx < filename.size(); idx++)
+    // Find out which node our child was
+    AddressSpace node_id = 0;
+    const ssize_t bytes = read(pipe_fds[0], &node_id, sizeof(node_id));
+    close(pipe_fds[0]);
+    if (bytes != (ssize_t)sizeof(node_id))
     {
-      if (filename[idx] == '%')
-        filename[idx] = '0';
+      printf("Child process did not report its node ID\n");
+      return 1;
     }
+    // Realm replaces the first '%' in the logfile name (after an
+    // optional leading '+' meaning append) with the node ID. Check the
+    // log file written by our own child, which has exited, so its log is
+    // complete. Every shard does the same auto tracing under control
+    // replication, so every node's log should show it. Do not read another
+    // node's log (e.g., node 0's): that process may not have exited yet
+    // when ours does, and on file systems without strong cross-node
+    // consistency (e.g., NFS home directories on Frontier compute nodes)
+    // its writes may not be visible from here until it does.
+    std::string filename(argv[*file_index]);
+    if (!filename.empty() && (filename[0] == '+'))
+      filename.erase(0, 1);
+    const size_t pct = filename.find('%');
+    if (pct != std::string::npos)
+      filename.replace(pct, 1, std::to_string(node_id));
     std::ifstream file(filename);
     if (!file.is_open())
     {
-      printf("Could not open file %s\n", argv[*file_index]);
+      printf("Could not open file %s\n", filename.c_str());
       return 1;
     }
     std::string line;
