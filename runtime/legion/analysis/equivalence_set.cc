@@ -2575,7 +2575,7 @@ namespace Legion {
         // if it is tied for the most uses
         unsigned max_count = next_samples[0].second;
         AddressSpaceID max_user = next_samples[0].first;
-        for (unsigned idx = 1; idx < next_samples.size(); idx++)
+        for (unsigned idx = 0; idx < next_samples.size(); idx++)
         {
           const AddressSpaceID user = next_samples[idx].first;
           const unsigned user_count = next_samples[idx].second;
