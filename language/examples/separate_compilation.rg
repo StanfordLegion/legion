@@ -41,7 +41,7 @@ for _, part in ipairs({"tasks_part1", "tasks_part2", "main"}) do
   assert(os.execute("cp " .. root_dir .. tasks_rg .. " " .. tmp_dir .. tasks_rg) == 0)
   local tasks_h = "separate_compilation_" .. part .. ".h"
   local tasks_lib = "-lseparate_compilation_" .. part
-  if os.execute(regent_exe .. " " .. tmp_dir .. tasks_rg .. " -fseparate 1") ~= 0 then
+  if os.execute("LAUNCHER= " .. regent_exe .. " " .. tmp_dir .. tasks_rg .. " -fseparate 1") ~= 0 then
     print("Error: failed to compile " .. tmp_dir .. tasks_rg)
     assert(false)
   end
