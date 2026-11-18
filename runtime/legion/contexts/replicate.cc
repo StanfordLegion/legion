@@ -3745,16 +3745,17 @@ namespace Legion {
       {
         if (node->is_disjoint(true /*from application*/))
         {
-          Error error(LEGION_PROGRAMMING_MODEL_EXCEPTION);
-          error << "Call to partitioning function " << function_name << " in "
-                << get_task_name() << " (UID " << get_unique_id()
-                << ") specified partition was "
-                << ((kind == LEGION_ALIASED_KIND) ? "ALIASED_KIND" :
-                    (kind == LEGION_ALIASED_COMPLETE_KIND) ?
-                                                    "ALIASED_COMPLETE_KIND" :
-                                                    "ALIASED_INCOMPLETE_KIND")
-                << " but the partition is disjoint.";
-          error.raise();
+          Warning warning;
+          warning << "Call to partitioning function " << function_name << " in "
+                  << get_task_name() << " (UID " << get_unique_id()
+                  << ") specified partition was "
+                  << ((kind == LEGION_ALIASED_KIND) ? "ALIASED_KIND" :
+                      (kind == LEGION_ALIASED_COMPLETE_KIND) ?
+                                                      "ALIASED_COMPLETE_KIND" :
+                                                      "ALIASED_INCOMPLETE_KIND")
+                  << " but the partition is disjoint. This could "
+                  << "lead to a performance bug.";
+          warning.raise();
         }
       }
       // Check completeness
@@ -3784,17 +3785,18 @@ namespace Legion {
       {
         if (node->is_complete(true /*from application*/))
         {
-          Error error(LEGION_PROGRAMMING_MODEL_EXCEPTION);
-          error << "Call to partitioning function " << function_name << " in "
-                << get_task_name() << " (UID " << get_unique_id()
-                << ") specified partition was "
-                << ((kind == LEGION_DISJOINT_INCOMPLETE_KIND) ?
-                        "DISJOINT_INCOMPLETE_KIND" :
-                    (kind == LEGION_ALIASED_INCOMPLETE_KIND) ?
-                        "ALIASED_INCOMPLETE_KIND" :
-                        "COMPUTE_INCOMPLETE_KIND")
-                << " but the partition is complete.";
-          error.raise();
+          Warning warning;
+          warning << "Call to partitioning function " << function_name << " in "
+                  << get_task_name() << " (UID " << get_unique_id()
+                  << ") specified partition was "
+                  << ((kind == LEGION_DISJOINT_INCOMPLETE_KIND) ?
+                          "DISJOINT_INCOMPLETE_KIND" :
+                      (kind == LEGION_ALIASED_INCOMPLETE_KIND) ?
+                          "ALIASED_INCOMPLETE_KIND" :
+                          "COMPUTE_INCOMPLETE_KIND")
+                  << " but the partition is complete. This could "
+                  << "lead to a performance bug.";
+          warning.raise();
         }
       }
     }
