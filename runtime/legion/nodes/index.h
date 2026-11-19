@@ -1411,9 +1411,13 @@ namespace Legion {
         RemoteKDTracker(void);
         ~RemoteKDTracker(void);
       public:
+        // Ask the targets for the children interfering with expr: with
+        // local_only, each target answers from its own kd-trees without
+        // asking other spaces (every dense child plus its own sparse ones);
+        // without it, the single target reports every interfering child
         RtEvent find_remote_interfering(
             const std::set<AddressSpaceID>& targets, IndexPartition handle,
-            IndexSpaceExpression* expr);
+            IndexSpaceExpression* expr, bool local_only = true);
         void get_remote_interfering(std::set<LegionColor>& colors);
         void process_remote_interfering_response(Deserializer& derez);
       protected:

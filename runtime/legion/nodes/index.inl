@@ -4110,12 +4110,37 @@ namespace Legion {
         bool local)
     //--------------------------------------------------------------------------
     {
+      if (total_children <= LEGION_MAX_BVH_FANOUT)
+        return false;
+      // A partition with a collective mapping can have copies on spaces that
+      // are not in the mapping: a cross-product partition, for example, is
+      // made by only some of the shards and other spaces receive a copy
+      // from the nearest member. The shard-rect exchange below is defined
+      // over the members of the mapping only, so such a copy cannot take
+      // part in it: forward the whole query to the nearest member instead,
+      // which answers with every interfering child
+      if ((collective_mapping != nullptr) &&
+          !collective_mapping->contains(local_space))
+      {
+        // Members ask for local answers only from other members
+        legion_assert(!local);
+        std::set<AddressSpaceID> nearest;
+        nearest.insert(collective_mapping->find_nearest(local_space));
+        RemoteKDTracker tracker;
+        const RtEvent ready = tracker.find_remote_interfering(
+            nearest, handle, expr, false /*local only*/);
+        if (ready.exists() && !ready.has_triggered())
+          ready.wait();
+        std::set<LegionColor> color_set;
+        tracker.get_remote_interfering(color_set);
+        if (!color_set.empty())
+          colors.insert(colors.end(), color_set.begin(), color_set.end());
+        return true;
+      }
       KDNode<DIM, T, LegionColor>* local_root =
           kd_root.load(std::memory_order_acquire);
       if (local_root == nullptr)
       {
-        if (total_children <= LEGION_MAX_BVH_FANOUT)
-          return false;
         DomainT<DIM, T> parent_space = parent->get_tight_domain();
         if (collective_mapping == nullptr)
         {
