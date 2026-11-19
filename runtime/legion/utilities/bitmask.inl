@@ -7759,22 +7759,23 @@ namespace Legion {
     {
       if (is_sparse())
       {
-        // Binary search for it
+        // Binary search for it over [first, last). The bounds are kept
+        // half-open so they never step below zero: a closed upper bound of
+        // sparse_size - 1 and mid - 1 wrap around for an empty set or a bit
+        // smaller than every element, and the search then reads far past
+        // the array
         unsigned first = 0;
-        unsigned last = sparse_size - 1;
-        unsigned mid = 0;
-        while (first <= last)
+        unsigned last = sparse_size;
+        while (first < last)
         {
-          mid = (first + last) / 2;
+          const unsigned mid = first + (last - first) / 2;
           const unsigned midval = mask.sparse[mid];
           if (bit == midval)
             return mid;
           else if (bit < midval)
-            last = mid - 1;
-          else if (midval < bit)
-            first = mid + 1;
+            last = mid;
           else
-            break;
+            first = mid + 1;
         }
         return -1;
       }

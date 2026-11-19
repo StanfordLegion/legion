@@ -3521,6 +3521,10 @@ namespace Legion {
     //--------------------------------------------------------------------------
     {
       legion_assert(collective_mapping != nullptr);
+      // The exchange is defined over the collective mapping's tree, so only
+      // its members take part (find_interfering_children_kd forwards the
+      // queries of a copy of this partition on any other space)
+      legion_assert(collective_mapping->contains(local_space));
       std::vector<AddressSpaceID> children;
       {
         AutoLock n_lock(node_lock);
@@ -3714,11 +3718,13 @@ namespace Legion {
     //--------------------------------------------------------------------------
     RtEvent IndexPartNode::RemoteKDTracker::find_remote_interfering(
         const std::set<AddressSpaceID>& targets, IndexPartition handle,
-        IndexSpaceExpression* expr)
+        IndexSpaceExpression* expr, bool local_only)
     //--------------------------------------------------------------------------
     {
       legion_assert(remaining.load() == 0);
       legion_assert(!targets.empty());
+      // A full answer only makes sense from a single target
+      legion_assert(local_only || (targets.size() == 1));
       remaining.store(targets.size());
       for (const AddressSpaceID& target : targets)
       {
@@ -3735,6 +3741,7 @@ namespace Legion {
           rez.serialize(handle);
           expr->pack_expression(rez, target);
           rez.serialize(this);
+          rez.serialize<bool>(local_only);
         }
         rez.dispatch(target);
       }
@@ -3825,11 +3832,21 @@ namespace Legion {
           IndexSpaceExpression::unpack_expression(derez, source);
       IndexPartNode::RemoteKDTracker* tracker;
       derez.deserialize(tracker);
+      bool local_only;
+      derez.deserialize<bool>(local_only);
 
       IndexPartNode* node = runtime->get_node(handle);
+      // Only spaces in the partition's collective mapping are asked: by
+      // members for their local children, and by non-members for the full
+      // answer (see IndexPartNodeT::find_interfering_children_kd)
+      legion_assert(node->collective_mapping != nullptr);
+      legion_assert(node->collective_mapping->contains(node->local_space));
       std::vector<LegionColor> local_colors;
-      node->find_interfering_children_kd(
-          expr, local_colors, true /*local only*/);
+      const bool used_kd =
+          node->find_interfering_children_kd(expr, local_colors, local_only);
+      // A non-member only forwards queries that take the kd-tree path
+      legion_assert(used_kd || local_only);
+      (void)used_kd;
       IndexPartitionRemoteInterferenceResponse rez;
       {
         RezCheck z2(rez);
