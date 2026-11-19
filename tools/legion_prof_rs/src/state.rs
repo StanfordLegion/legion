@@ -5555,8 +5555,10 @@ impl State {
                     last_reader: last_reader.user,
                 });
             }
-            // Record the live ranges on the instance
-            inst.set_live_ranges(live_ranges);
+            // Leave liveness unset if timing skew discarded every range.
+            if !live_ranges.is_empty() {
+                inst.set_live_ranges(live_ranges);
+            }
         });
         pb.finish_and_clear();
         // Restore mems
