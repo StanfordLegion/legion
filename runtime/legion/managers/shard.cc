@@ -448,7 +448,7 @@ namespace Legion {
                 rez.serialize(shard);
                 rez.serialize<size_t>(virtual_mappings.size());
                 for (unsigned idx = 0; idx < virtual_mappings.size(); idx++)
-                  rez.serialize<bool>(virtual_mappings[idx]);
+                  rez.serialize<bool>(static_cast<bool>(virtual_mappings[idx]));
                 pack_global_ref(rez);
               }
               rez.dispatch(child);
