@@ -1411,13 +1411,11 @@ namespace Legion {
         RemoteKDTracker(void);
         ~RemoteKDTracker(void);
       public:
-        // Ask the targets for the children interfering with expr: with
-        // local_only, each target answers from its own kd-trees without
-        // asking other spaces (every dense child plus its own sparse ones);
-        // without it, the single target reports every interfering child
+        // Each target answers with every dense child and its own sparse
+        // children that interfere with the expression.
         RtEvent find_remote_interfering(
             const std::set<AddressSpaceID>& targets, IndexPartition handle,
-            IndexSpaceExpression* expr, bool local_only = true);
+            IndexSpaceExpression* expr);
         void get_remote_interfering(std::set<LegionColor>& colors);
         void process_remote_interfering_response(Deserializer& derez);
       protected:
@@ -1519,6 +1517,7 @@ namespace Legion {
       virtual bool find_local_shard_rects(void) = 0;
       virtual void pack_shard_rects(Serializer& rez, bool clear) = 0;
       virtual void unpack_shard_rects(Deserializer& derez) = 0;
+      bool process_shard_rects_request(AddressSpaceID source);
       bool process_shard_rects_response(Deserializer& derez, AddressSpace src);
       bool perform_shard_rects_notification(void);
     public:
@@ -1556,6 +1555,8 @@ namespace Legion {
       // Help for building distributed kd-trees with shard mappings
       RtUserEvent shard_rects_ready;
       unsigned remaining_rect_notifications;
+      // Non-members waiting for the owner to finish the gather.
+      std::vector<AddressSpaceID> shard_rects_requesters;
     };
 
     /**

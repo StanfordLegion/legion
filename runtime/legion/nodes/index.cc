@@ -3521,11 +3521,8 @@ namespace Legion {
     //--------------------------------------------------------------------------
     {
       legion_assert(collective_mapping != nullptr);
-      // The exchange is defined over the collective mapping's tree, so only
-      // its members take part (find_interfering_children_kd forwards the
-      // queries of a copy of this partition on any other space)
-      legion_assert(collective_mapping->contains(local_space));
-      std::vector<AddressSpaceID> children;
+      const bool member = collective_mapping->contains(local_space);
+      std::vector<AddressSpaceID> targets;
       {
         AutoLock n_lock(node_lock);
         if (shard_rects_ready.exists())
@@ -3533,25 +3530,68 @@ namespace Legion {
         shard_rects_ready = Runtime::create_rt_user_event();
         // Add a reference to keep this node alive until this all done
         add_base_gc_ref(RUNTIME_REF);
-        // Figure out how many downstream requests we have
-        collective_mapping->get_children(owner_space, local_space, children);
-        // Need to see all our children notifications plus our local rectangles
-        remaining_rect_notifications = children.size() + 1;
+        if (member)
+        {
+          collective_mapping->get_children(owner_space, local_space, targets);
+          // Count the local rectangles and the responses from our children.
+          remaining_rect_notifications = targets.size() + 1;
+        }
+        else
+          // A non-member fetches the completed gather from the owner.
+          targets.push_back(owner_space);
         initialize_shard_rects();
       }
-      if (!children.empty())
+      if (!targets.empty())
       {
         IndexPartitionShardRectsRequest rez;
         {
           RezCheck z(rez);
           rez.serialize(handle);
         }
-        for (const AddressSpaceID& child : children) rez.dispatch(child);
+        for (const AddressSpaceID& target : targets) rez.dispatch(target);
       }
       // Compute our local shard rectangles
-      if (find_local_shard_rects())
+      if (member && find_local_shard_rects())
         std::abort();  // should never delete ourselves
       return shard_rects_ready;
+    }
+
+    //--------------------------------------------------------------------------
+    bool IndexPartNode::process_shard_rects_request(AddressSpaceID source)
+    //--------------------------------------------------------------------------
+    {
+      legion_assert(collective_mapping != nullptr);
+      legion_assert(collective_mapping->contains(local_space));
+      if (collective_mapping->contains(source))
+      {
+        request_shard_rects();
+        return false;
+      }
+
+      legion_assert(is_owner());
+      add_base_gc_ref(RUNTIME_REF);
+      request_shard_rects();
+      bool gather_pending;
+      {
+        AutoLock n_lock(node_lock);
+        // Register under the same lock that protects gather completion.
+        gather_pending = (remaining_rect_notifications > 0);
+        if (gather_pending)
+          shard_rects_requesters.push_back(source);
+      }
+      if (!gather_pending)
+      {
+        // The owner retains the completed rectangles for late requests.
+        IndexPartitionShardRectsResponse rez;
+        {
+          RezCheck z(rez);
+          rez.serialize(handle);
+          rez.serialize<bool>(false /*up*/);
+          pack_shard_rects(rez, false /*clear*/);
+        }
+        rez.dispatch(source);
+      }
+      return remove_base_gc_ref(RUNTIME_REF);
     }
 
     //--------------------------------------------------------------------------
@@ -3564,6 +3604,7 @@ namespace Legion {
       derez.deserialize<bool>(up);
       if (up)
       {
+        legion_assert(collective_mapping->contains(local_space));
         bool need_local = false;
         std::vector<AddressSpaceID> children;
         AutoLock n_lock(node_lock);
@@ -3628,23 +3669,28 @@ namespace Legion {
       {
         // Going down
         AutoLock n_lock(node_lock);
-        unpack_shard_rects(derez);
         legion_assert(shard_rects_ready.exists());
-        std::vector<AddressSpaceID> children;
-        collective_mapping->get_children(owner_space, local_space, children);
-        if (!children.empty())
+        legion_assert(!shard_rects_ready.has_triggered());
+        unpack_shard_rects(derez);
+        if (collective_mapping->contains(local_space))
         {
-          IndexPartitionShardRectsResponse rez;
+          std::vector<AddressSpaceID> children;
+          collective_mapping->get_children(owner_space, local_space, children);
+          if (!children.empty())
           {
-            RezCheck z(rez);
-            rez.serialize(handle);
-            rez.serialize<bool>(false);  // going down
-            pack_shard_rects(rez, false /*clear*/);
+            IndexPartitionShardRectsResponse rez;
+            {
+              RezCheck z(rez);
+              rez.serialize(handle);
+              rez.serialize<bool>(false);  // going down
+              pack_shard_rects(rez, false /*clear*/);
+            }
+            for (const AddressSpaceID& child : children) rez.dispatch(child);
           }
-          for (const AddressSpaceID& child : children) rez.dispatch(child);
         }
-        // Only trigger this after we've packed the shard rects since the
-        // local node is going to mutate it with its own values after this
+        else
+          legion_assert(source == owner_space);
+        // The local kd-tree builder can consume the dense rects after this.
         Runtime::trigger_event(shard_rects_ready);
         return remove_base_gc_ref(RUNTIME_REF);
       }
@@ -3663,8 +3709,9 @@ namespace Legion {
         if (is_owner())
         {
           legion_assert(shard_rects_ready.exists());
-          std::vector<AddressSpaceID> children;
-          collective_mapping->get_children(owner_space, local_space, children);
+          std::vector<AddressSpaceID> targets;
+          targets.swap(shard_rects_requesters);
+          collective_mapping->get_children(owner_space, local_space, targets);
           // We've got all the data now, so we can broadcast it back out
           IndexPartitionShardRectsResponse rez;
           {
@@ -3673,10 +3720,9 @@ namespace Legion {
             rez.serialize<bool>(false);  // sending down the tree now
             pack_shard_rects(rez, false /*clear*/);
           }
-          // Only trigger this after we've packed the shard rects since the
-          // local node is going to mutate it with its own values after this
+          // The local kd-tree builder can run after the broadcast is packed.
           Runtime::trigger_event(shard_rects_ready);
-          for (const AddressSpaceID& child : children) rez.dispatch(child);
+          for (const AddressSpaceID& target : targets) rez.dispatch(target);
           return remove_base_gc_ref(RUNTIME_REF);
         }
         else
@@ -3718,13 +3764,11 @@ namespace Legion {
     //--------------------------------------------------------------------------
     RtEvent IndexPartNode::RemoteKDTracker::find_remote_interfering(
         const std::set<AddressSpaceID>& targets, IndexPartition handle,
-        IndexSpaceExpression* expr, bool local_only)
+        IndexSpaceExpression* expr)
     //--------------------------------------------------------------------------
     {
       legion_assert(remaining.load() == 0);
       legion_assert(!targets.empty());
-      // A full answer only makes sense from a single target
-      legion_assert(local_only || (targets.size() == 1));
       remaining.store(targets.size());
       for (const AddressSpaceID& target : targets)
       {
@@ -3741,7 +3785,6 @@ namespace Legion {
           rez.serialize(handle);
           expr->pack_expression(rez, target);
           rez.serialize(this);
-          rez.serialize<bool>(local_only);
         }
         rez.dispatch(target);
       }
@@ -3797,14 +3840,15 @@ namespace Legion {
 
     //--------------------------------------------------------------------------
     /*static*/ void IndexPartitionShardRectsRequest::handle(
-        Deserializer& derez, AddressSpaceID)
+        Deserializer& derez, AddressSpaceID source)
     //--------------------------------------------------------------------------
     {
       DerezCheck z(derez);
       IndexPartition handle;
       derez.deserialize(handle);
       IndexPartNode* node = runtime->get_node(handle);
-      node->request_shard_rects();
+      if (node->process_shard_rects_request(source))
+        delete node;
     }
 
     //--------------------------------------------------------------------------
@@ -3832,20 +3876,14 @@ namespace Legion {
           IndexSpaceExpression::unpack_expression(derez, source);
       IndexPartNode::RemoteKDTracker* tracker;
       derez.deserialize(tracker);
-      bool local_only;
-      derez.deserialize<bool>(local_only);
 
       IndexPartNode* node = runtime->get_node(handle);
-      // Only spaces in the partition's collective mapping are asked: by
-      // members for their local children, and by non-members for the full
-      // answer (see IndexPartNodeT::find_interfering_children_kd)
       legion_assert(node->collective_mapping != nullptr);
       legion_assert(node->collective_mapping->contains(node->local_space));
       std::vector<LegionColor> local_colors;
-      const bool used_kd =
-          node->find_interfering_children_kd(expr, local_colors, local_only);
-      // A non-member only forwards queries that take the kd-tree path
-      legion_assert(used_kd || local_only);
+      const bool used_kd = node->find_interfering_children_kd(
+          expr, local_colors, true /*local*/);
+      legion_assert(used_kd);
       (void)used_kd;
       IndexPartitionRemoteInterferenceResponse rez;
       {

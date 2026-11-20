@@ -2250,10 +2250,10 @@ namespace Legion {
         else
           break;
       }
-      legion_assert(first != last);
-      const unsigned diff_low = search - (*this)[first];
-      const unsigned diff_high = (*this)[last] - search;
-      if (diff_low < diff_high)
+      legion_assert(first == last + 1);
+      const unsigned diff_low = search - (*this)[last];
+      const unsigned diff_high = (*this)[first] - search;
+      if (diff_high < diff_low)
         return (*this)[first];
       else
         return (*this)[last];
