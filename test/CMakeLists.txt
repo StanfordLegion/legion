@@ -56,3 +56,7 @@ endif()
 if(Legion_NETWORKS)
   add_subdirectory(bug954)
 endif()
+
+if(Legion_NETWORKS STREQUAL "mpi")
+  add_subdirectory(kdtree_nonmember)
+endif()

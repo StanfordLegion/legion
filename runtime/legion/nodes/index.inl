@@ -4112,31 +4112,6 @@ namespace Legion {
     {
       if (total_children <= LEGION_MAX_BVH_FANOUT)
         return false;
-      // A partition with a collective mapping can have copies on spaces that
-      // are not in the mapping: a cross-product partition, for example, is
-      // made by only some of the shards and other spaces receive a copy
-      // from the nearest member. The shard-rect exchange below is defined
-      // over the members of the mapping only, so such a copy cannot take
-      // part in it: forward the whole query to the nearest member instead,
-      // which answers with every interfering child
-      if ((collective_mapping != nullptr) &&
-          !collective_mapping->contains(local_space))
-      {
-        // Members ask for local answers only from other members
-        legion_assert(!local);
-        std::set<AddressSpaceID> nearest;
-        nearest.insert(collective_mapping->find_nearest(local_space));
-        RemoteKDTracker tracker;
-        const RtEvent ready = tracker.find_remote_interfering(
-            nearest, handle, expr, false /*local only*/);
-        if (ready.exists() && !ready.has_triggered())
-          ready.wait();
-        std::set<LegionColor> color_set;
-        tracker.get_remote_interfering(color_set);
-        if (!color_set.empty())
-          colors.insert(colors.end(), color_set.begin(), color_set.end());
-        return true;
-      }
       KDNode<DIM, T, LegionColor>* local_root =
           kd_root.load(std::memory_order_acquire);
       if (local_root == nullptr)
@@ -4225,8 +4200,15 @@ namespace Legion {
                       parent_space.bounds, sparse_shard_spaces),
                   std::memory_order_release);
             }
-            // Add any local sparse spaces into the dense remote rects
-            // All the local dense spaces are already included
+            // The owner keeps the original gather result for late snapshots.
+            // The tree consumes its input and includes exact local sparse
+            // rectangles, so give it a separate vector in that case.
+            std::vector<std::pair<Rect<DIM, T>, LegionColor> > bounds;
+            if (is_owner() &&
+                (collective_mapping->size() < runtime->total_address_spaces))
+              bounds = *dense_shard_rects;
+            else
+              bounds.swap(*dense_shard_rects);
             for (ColorSpaceIterator itr(this, true /*local only*/); itr; itr++)
             {
               IndexSpaceNode* child = get_child(*itr);
@@ -4234,10 +4216,10 @@ namespace Legion {
               if (space.empty() || space.dense())
                 continue;
               for (RectInDomainIterator<DIM, T> it(space); it(); it++)
-                dense_shard_rects->emplace_back(std::make_pair(*it, *itr));
+                bounds.emplace_back(std::make_pair(*it, *itr));
             }
-            KDNode<DIM, T, LegionColor>* root = new KDNode<DIM, T, LegionColor>(
-                parent_space.bounds, *dense_shard_rects);
+            KDNode<DIM, T, LegionColor>* root =
+                new KDNode<DIM, T, LegionColor>(parent_space.bounds, bounds);
             AutoLock n_lock(node_lock);
             legion_assert(kd_root.load(std::memory_order_relaxed) == nullptr);
             kd_root.store(root, std::memory_order_release);
