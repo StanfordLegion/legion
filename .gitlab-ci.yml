@@ -340,6 +340,7 @@ before_script:
         UCX_CONFIG_OPTS="--without-cuda"
         export UCX_TLS=^sm
       fi
+      export UCX_MEM_MMAP_HOOK_MODE=reloc # work around rare crash due to UCX memory registration hook
       contrib/configure-release-mt --prefix=$UCX_ROOT $UCX_CONFIG_OPTS
       make -j8 install
       export PATH=$PATH:$UCX_ROOT/bin
