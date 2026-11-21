@@ -24,6 +24,13 @@ namespace {
     }
   }
 
+  void report_progress(const Task* task, const char* message)
+  {
+    std::fprintf(
+        stderr, "kdtree_nonmember shard %u %s\n", task->get_shard_id(),
+        message);
+  }
+
   void check_colors(
       Internal::IndexPartNode* partition, IndexSpace query,
       const std::vector<LegionColor>& expected)
@@ -41,6 +48,7 @@ namespace {
       Runtime* runtime)
   {
     check(task->get_total_shards() == 4, "Expected four shards");
+    report_progress(task, "creating cross-product partitions");
 
     const IndexSpaceT<1> parent = runtime->create_index_space(
         ctx, Rect<1>(0, NUM_COLORS * COLOR_WIDTH - 1));
@@ -111,21 +119,31 @@ namespace {
 
     // Only non-members query the cold partition, starting its gather.
     if (!cold_member)
+    {
+      report_progress(task, "querying the cold partition");
       check_colors(cold, parent, all_colors);
+    }
     if (warm->is_owner())
+    {
+      report_progress(task, "building the warm partition tree");
       check_colors(warm, dense, {0});
+    }
+    report_progress(task, "waiting for the warm partition tree");
     warm_ready.arrive();
-    warm_ready.wait();
+    // PhaseBarrier::wait waits on the previous generation.
+    runtime->advance_phase_barrier(ctx, warm_ready).wait();
 
     // The first non-member request arrives after the owner built its tree.
     if (!warm_member)
     {
+      report_progress(task, "querying the warm partition");
       check_colors(warm, dense, {0});
       check_colors(warm, sparse, {NUM_COLORS - 1});
       check_colors(warm, gaps, {});
       check_colors(warm, parent, all_colors);
     }
 
+    report_progress(task, "destroying test resources");
     runtime->destroy_phase_barrier(ctx, warm_ready);
     runtime->destroy_index_space(ctx, gaps);
     runtime->destroy_index_space(ctx, sparse);
@@ -139,6 +157,7 @@ namespace {
     runtime->destroy_index_space(ctx, source_colors);
     runtime->destroy_index_space(ctx, base_colors);
     runtime->destroy_index_space(ctx, parent);
+    report_progress(task, "finished the test task");
   }
 }  // namespace
 
@@ -149,5 +168,6 @@ int main(int argc, char** argv)
   registrar.add_constraint(ProcessorConstraint(Processor::LOC_PROC));
   registrar.set_replicable();
   Runtime::preregister_task_variant<top_level_task>(registrar);
+  std::fputs("kdtree_nonmember starting the runtime\n", stderr);
   return Runtime::start(argc, argv);
 }
