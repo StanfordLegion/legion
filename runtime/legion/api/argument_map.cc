@@ -530,7 +530,12 @@ namespace Legion {
       // If they are already equivalent then we're done
       if (equivalent)
         return;
-      // Otherwise we need to make them equivalent
+      // Otherwise we need to make them equivalent. A replicated future map
+      // may have to wait for its producer's sharding function to find them.
+      if (future_map.impl->is_replicate_future_map())
+        future_map.impl->perform_blocking_call(
+            BlockingCall::FUTURE_MAP_ALL_POINTS, DomainPoint(),
+            RtEvent::NO_RT_EVENT);
       std::map<DomainPoint, FutureImpl*> futures;
       future_map.impl->get_all_futures(futures);
       arguments.clear();

@@ -988,6 +988,7 @@ namespace Legion {
 #endif
               ctx->get_next_blocking_index();
           legion_assert(index == finder->second.first->blocking_index);
+          finder->second.first->record_shard_producer(ctx->get_shard_id(), op);
           FutureMap result(finder->second.first);
           legion_assert(finder->second.second > 0);
           if (--finder->second.second == 0)

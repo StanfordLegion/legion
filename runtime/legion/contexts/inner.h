@@ -839,11 +839,26 @@ namespace Legion {
           Provenance* provenance) override;
       virtual void end_trace(
           TraceID tid, bool deprecated, Provenance* provenance) override;
-      virtual void record_blocking_call(
-          uint64_t future_coordinate, bool invalidate_trace = true) override;
-      virtual void wait_on_future(FutureImpl* future, RtEvent ready) override;
-      virtual void wait_on_future_map(
-          FutureMapImpl* map, RtEvent ready) override;
+      // A wait on an application event follows every operation issued so
+      // far, so it is reported with the index the next operation would get
+      virtual void wait_on_blocking_call(
+          BlockingCall::Kind kind, ApEvent ready) override;
+      using TaskContext::wait_on_blocking_call;
+    protected:
+      // Dispatch after any replicated API verification, so automatic
+      // tracing can flush before the call runs without preceding the check.
+      virtual void begin_trace_internal(
+          TraceID tid, bool logical_only, bool static_trace,
+          const std::set<RegionTreeID>* managed, bool deprecated,
+          Provenance* provenance);
+      virtual void complete_frame_internal(Provenance* provenance);
+      virtual void end_task_internal(
+          const void* res, size_t res_size, bool owned, PhysicalInstance inst,
+          FutureFunctor* callback_functor,
+          const Realm::ExternalInstanceResource* resource,
+          void (*freefunc)(const Realm::ExternalInstanceResource&),
+          const void* metadataptr, size_t metadatasize, ApEvent effects);
+      virtual void record_blocking_call(const BlockingCall& call) override;
     public:
       void increment_outstanding(void);
       void decrement_outstanding(void);
@@ -1132,6 +1147,10 @@ namespace Legion {
       // task like a garbage collector that need to be inserted
       // into the stream of operations from the task
       std::vector<Operation*> unordered_ops;
+      // Set while the automatic tracer issues operations from its buffer:
+      // unordered operations go after everything that preceded them in
+      // program order, so they wait until that buffer has drained
+      bool hold_unordered_ops;
     protected:
       // Some help for Legion Spy for validating fences
       std::deque<UniqueID> ops_since_last_fence;
@@ -1190,6 +1209,9 @@ namespace Legion {
       std::atomic<realm_id_t> physical_trace_replay_status;
       RtUserEvent window_wait;
       std::deque<FrameOp*> frame_ops;
+      // complete_frame inside a replaying trace postpones its wait to
+      // end_trace: the frame commits only once the whole trace is issued
+      bool frame_wait_deferred;
     protected:
       // Number of sub-tasks ready to map
       unsigned outstanding_subtasks;

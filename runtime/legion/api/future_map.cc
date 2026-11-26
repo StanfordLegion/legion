@@ -329,6 +329,22 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
+    void FutureMapImpl::perform_blocking_call(
+        BlockingCall::Kind kind, const DomainPoint& point, RtEvent ready)
+    //--------------------------------------------------------------------------
+    {
+      // As in FutureImpl::wait: only a caller at the depth of the producer's
+      // context can find the producer still unissued, so only it reports
+      if ((implicit_context != nullptr) &&
+          (implicit_context->get_depth() == op_depth))
+        FutureImpl::find_blocking_context(context)->wait_on_blocking_call(
+            BlockingCall(kind, ContextCoordinate(blocking_index), point),
+            ready);
+      else if (ready.exists() && !ready.has_triggered())
+        ready.wait();
+    }
+
+    //--------------------------------------------------------------------------
     void FutureMapImpl::set_future(const DomainPoint& point, FutureImpl* impl)
     //--------------------------------------------------------------------------
     {
@@ -355,7 +371,8 @@ namespace Legion {
         bool silence_warnings, const char* warning_string)
     //--------------------------------------------------------------------------
     {
-      if (implicit_context != context)
+      // Another shard of the creating task shares this future map
+      if (!FutureImpl::shares_context(implicit_context, context))
       {
         Error error(LEGION_PROGRAMMING_MODEL_EXCEPTION);
         error << "Invalid request to wait on all results of a future map "
@@ -376,9 +393,40 @@ namespace Legion {
           warning << " Warning string: " << warning_string;
         warning.raise();
       }
-      context->record_blocking_call(blocking_index);
+      // On the caller's own context: each shard waits on its own barrier
+      TaskContext* const blocking_context =
+          FutureImpl::find_blocking_context(context);
+      std::vector<RtEvent> ready_events;
       if (op != nullptr)
-        context->wait_on_future_map(this, op->get_commit_event(op_gen));
+        ready_events.push_back(get_producer_commit_event(blocking_context));
+      // The futures the map holds: for a map made from existing futures the
+      // producer is a creation operation that says nothing about their values
+      std::vector<FutureImpl*> held;
+      {
+        AutoLock fm_lock(future_map_lock, false /*exclusive*/);
+        held.reserve(futures.size());
+        for (const std::pair<const DomainPoint, FutureImpl*>& future : futures)
+          held.push_back(future.second);
+      }
+      for (FutureImpl* future : held)
+      {
+        const ApEvent complete = future->get_complete_event();
+        if (complete.exists())
+          ready_events.push_back(Runtime::protect_event(complete));
+      }
+      blocking_context->wait_on_blocking_call(
+          BlockingCall(
+              BlockingCall::FUTURE_MAP_RESULTS,
+              ContextCoordinate(blocking_index)),
+          Runtime::merge_events(ready_events));
+    }
+
+    //--------------------------------------------------------------------------
+    RtEvent FutureMapImpl::get_producer_commit_event(TaskContext* waiter)
+    //--------------------------------------------------------------------------
+    {
+      legion_assert(op != nullptr);
+      return op->get_commit_event(op_gen);
     }
 
     //--------------------------------------------------------------------------
@@ -495,17 +543,13 @@ namespace Legion {
         const std::map<DomainPoint, Future>& others)
     //--------------------------------------------------------------------------
     {
-      // No need for the lock here since we're initializing
-      for (const std::pair<const DomainPoint, FutureImpl*>& future : futures)
-      {
-        future.second->remove_nested_gc_ref(did);
-        if (future.second->remove_nested_resource_ref(did))
-          delete future.second;
-      }
-      futures.clear();
+      // The shards of one process share a collectively constructed map and
+      // each supplies its own points, so the entries accumulate
+      AutoLock fm_lock(future_map_lock);
       for (const std::pair<const DomainPoint, Future>& future_pair : others)
       {
         FutureImpl* impl = future_pair.second.impl;
+        legion_assert(futures.find(future_pair.first) == futures.end());
         impl->add_nested_resource_ref(did);
         impl->add_nested_gc_ref(did);
         futures[future_pair.first] = impl;
@@ -894,6 +938,16 @@ namespace Legion {
         const DomainPoint& point, bool internal, RtEvent* wait_on)
     //--------------------------------------------------------------------------
     {
+      // Index tasks and other operations going through the pipeline don't
+      // pick their sharding functor until they start going through the
+      // pipeline, so the application may have to wait for it here: a
+      // blocking call like any other, reported on every call so that every
+      // shard makes the same ones
+      if (!internal)
+        perform_blocking_call(
+            BlockingCall::FUTURE_MAP_POINT, point,
+            (sharding_function == nullptr) ? get_sharding_function_ready() :
+                                             RtEvent::NO_RT_EVENT);
       // Do a quick check to see if we've already got it
       {
         AutoLock f_lock(future_map_lock, false /*exclusive*/);
@@ -908,22 +962,7 @@ namespace Legion {
       {
         RtEvent wait_on = get_sharding_function_ready();
         if (wait_on.exists() && !wait_on.has_triggered())
-        {
-          // This is a bit unfortunate but should be a pretty rare
-          // situation so we just need to make it correct right now
-          // Index tasks and other operations going through the pipeline
-          // don't pick their sharding functor until they start going
-          // through the pipeline, so we need to tell auto-tracing to
-          // not buffer the producer of this future map to avoid a hang.
-          // This doesn't apply to invalidating traces though since we're
-          // not actually blocking waiting on a result computed by the
-          // trace so we set the flag saying this doesn't invalidate
-          // the trace replay.
-          if (!internal)
-            context->record_blocking_call(
-                blocking_index, false /*invalidate trace*/);
           wait_on.wait();
-        }
       }
       Domain domain = shard_domain->get_tight_domain();
       const ShardID owner_shard =
@@ -992,16 +1031,6 @@ namespace Legion {
       {
         ReplicateContext* repl_ctx =
             legion_safe_cast<ReplicateContext*>(implicit_context);
-        for (int i = 0; runtime->safe_control_replication && (i < 2); i++)
-        {
-          ReplicateContext::HashVerifier hasher(
-              repl_ctx, runtime->safe_control_replication > 1, i > 0);
-          hasher.hash(
-              ReplicateContext::REPLICATE_FUTURE_MAP_GET_ALL_FUTURES, __func__);
-          repl_ctx->hash_future_map(hasher, FutureMap(this), "future map");
-          if (hasher.verify(__func__))
-            break;
-        }
         std::map<DomainPoint, FutureImpl*> local_futures;
         get_shard_local_futures(repl_ctx->owner_shard->shard_id, local_futures);
         FutureNameExchange collective(repl_ctx, COLLECTIVE_LOC_32);
@@ -1020,6 +1049,32 @@ namespace Legion {
       }
       // No need for the lock now that we know that we have all of them
       others = futures;
+    }
+
+    //--------------------------------------------------------------------------
+    void ReplFutureMapImpl::record_shard_producer(
+        ShardID shard, Operation* producer)
+    //--------------------------------------------------------------------------
+    {
+      AutoLock fm_lock(future_map_lock);
+      legion_assert(shard_producers.find(shard) == shard_producers.end());
+      shard_producers[shard] =
+          std::make_pair(producer, producer->get_generation());
+    }
+
+    //--------------------------------------------------------------------------
+    RtEvent ReplFutureMapImpl::get_producer_commit_event(TaskContext* waiter)
+    //--------------------------------------------------------------------------
+    {
+      if (waiter == context)
+        return FutureMapImpl::get_producer_commit_event(waiter);
+      // Another shard of the creating task: its own copy of the producer,
+      // whose points the creating shard's copy knows nothing about
+      AutoLock fm_lock(future_map_lock, false /*exclusive*/);
+      std::map<ShardID, std::pair<Operation*, GenerationID> >::const_iterator
+          finder = shard_producers.find(waiter->get_shard_id());
+      legion_assert(finder != shard_producers.end());
+      return finder->second.first->get_commit_event(finder->second.second);
     }
 
     //--------------------------------------------------------------------------

@@ -38,6 +38,9 @@ namespace Legion {
       bool has_prefix(const std::vector<Murmur3Hasher::Hash>& hashes) const;
       void insert(std::vector<Murmur3Hasher::Hash>& hashes, uint64_t opidx);
       void flush(uint64_t opidx);
+      // The opidx of the oldest operation still buffered (or of the next
+      // one, if none is): every operation before it has been issued.
+      uint64_t get_buffered_start(void) const { return operation_start_idx; }
     private:
       bool is_operation_ignorable_in_traces(Operation* op);
       // flush_buffer executes operations until opidx, or flushes

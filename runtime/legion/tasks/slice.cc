@@ -576,48 +576,29 @@ namespace Legion {
         VariantImpl* variant, const std::deque<InstanceSet>& parent_instances)
     //--------------------------------------------------------------------------
     {
-      // Need to handle inter-space dependences correctly here
-      std::map<PointTask*, unsigned> remaining;
-      std::map<RtEvent, std::vector<PointTask*>> event_deps;
-      for (PointTask* const pt : points)
-        if (!pt->has_remaining_inlining_dependences(remaining, event_deps))
-          pt->perform_inlining(variant, parent_instances);
-      while (!remaining.empty())
+      // Mapping events can belong to this slice or to an earlier launch.
+      // Each point is issued once, directly or in a continuation deferred on
+      // all of its mapping preconditions; no retry loop is needed.
+      // Keep the pointers on the stack: the last point can reclaim the slice.
+      const std::vector<PointTask*> to_inline(points);
+      PointTask::InliningState* state = nullptr;
+      for (PointTask* const pt : to_inline)
       {
-        [[maybe_unused]] bool found =
-            false;  // should find at least one each iteration
-        for (std::map<PointTask*, unsigned>::iterator it = remaining.begin();
-             it != remaining.end();
-             /*nothing*/)
+        const RtEvent ready = pt->perform_pointwise_analysis();
+        if (ready.exists() && !ready.has_triggered())
         {
-          if (it->second == 0)
+          if (state == nullptr)
           {
-            const RtEvent mapped = it->first->get_mapped_event();
-            it->first->perform_inlining(variant, parent_instances);
-            found = true;
-            legion_assert(mapped.has_triggered());
-            std::map<RtEvent, std::vector<PointTask*>>::const_iterator finder =
-                event_deps.find(mapped);
-            if (finder != event_deps.end())
-            {
-              for (unsigned idx = 0; idx < finder->second.size(); idx++)
-              {
-                std::map<PointTask*, unsigned>::iterator point_finder =
-                    remaining.find(finder->second[idx]);
-                legion_assert(point_finder != remaining.end());
-                legion_assert(point_finder->second > 0);
-                point_finder->second--;
-              }
-              event_deps.erase(finder);
-            }
-            std::map<PointTask*, unsigned>::iterator to_delete = it++;
-            remaining.erase(to_delete);
+            state = new PointTask::InliningState(variant, parent_instances);
+            state->add_reference();  // keep it through scheduling all points
           }
-          else
-            it++;
+          pt->defer_inlining(state, ready);
         }
-        legion_assert(found);
+        else
+          pt->perform_inlining(variant, parent_instances);
       }
+      if ((state != nullptr) && state->remove_reference())
+        delete state;
     }
 
     //--------------------------------------------------------------------------

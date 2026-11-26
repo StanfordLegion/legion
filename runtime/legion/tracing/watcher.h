@@ -45,6 +45,10 @@ namespace Legion {
           const Murmur3Hasher::Hash* hashes, size_t size, uint64_t opidx);
       TrieQueryResult query(
           const Murmur3Hasher::Hash* hashes, size_t size) const;
+      uint64_t get_buffered_start(void) const
+      {
+        return cache.get_buffered_start();
+      }
     private:
       TraceCache cache;
     private:

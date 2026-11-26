@@ -122,7 +122,10 @@ namespace Legion {
   bool Future::is_ready(bool subscribe) const
   //--------------------------------------------------------------------------
   {
-    if ((impl == nullptr) || (Internal::implicit_context != impl->context))
+    // Another shard of the creating task shares the future and asks about
+    // the same producer
+    if ((impl == nullptr) || !Internal::FutureImpl::shares_context(
+                                 Internal::implicit_context, impl->context))
       return true;
     return impl->is_ready(subscribe);
   }
@@ -333,7 +336,8 @@ namespace Legion {
         provenance(prov), local_visible_memory(Memory::NO_MEMORY),
         metadata(nullptr), metasize(0), future_size(0),
         upper_bound_size(SIZE_MAX), callback_functor(nullptr),
-        own_callback_functor(false), future_size_set(false)
+        own_callback_functor(false), future_size_set(false),
+        future_size_set_at_creation(false)
     //--------------------------------------------------------------------------
     {
       empty.store(true);
@@ -359,7 +363,8 @@ namespace Legion {
         producer_uid(uid), coordinate(coord), provenance(prov),
         local_visible_memory(Memory::NO_MEMORY), metadata(nullptr), metasize(0),
         future_size(0), upper_bound_size(SIZE_MAX), callback_functor(nullptr),
-        own_callback_functor(false), future_size_set(false)
+        own_callback_functor(false), future_size_set(false),
+        future_size_set_at_creation(false)
     //--------------------------------------------------------------------------
     {
       empty.store(true);
@@ -498,8 +503,11 @@ namespace Legion {
         legion_assert(producer_depth <= context_depth);
         if (producer_depth < context_depth)
           return;
-        context->record_blocking_call(coordinate.context_index);
-        context->wait_on_future(this, producer_op->get_commit_event(op_gen));
+        // On the caller's own context: shards of one process share this
+        // future, and each shard must wait on its own future-wait barrier
+        find_blocking_context(context)->wait_on_blocking_call(
+            BlockingCall(BlockingCall::FUTURE_RESULT, coordinate),
+            producer_op->get_commit_event(op_gen));
       }
       else
         get_complete_event().external_wait();
@@ -1142,6 +1150,7 @@ namespace Legion {
     {
       // Make sure we are subscribed
       AutoLock f_lock(future_lock);
+      RtEvent wait_on;
       if (!future_size_set)
       {
         if (!future_size_ready.exists())
@@ -1151,22 +1160,69 @@ namespace Legion {
           if (!subscription_event.exists())
             subscribe(false /*need lock*/);
         }
-        const RtEvent wait_on = future_size_ready;
-        f_lock.release();
-        wait_on.wait();
-        f_lock.reacquire();
-        legion_assert(future_size_set);
+        wait_on = future_size_ready;
       }
+      f_lock.release();
+      perform_blocking_call(BlockingCall::FUTURE_SIZE, wait_on);
+      f_lock.reacquire();
+      legion_assert(future_size_set);
       return future_size;
+    }
+
+    //--------------------------------------------------------------------------
+    void FutureImpl::perform_blocking_call(
+        BlockingCall::Kind kind, RtEvent ready)
+    //--------------------------------------------------------------------------
+    {
+      // As in wait: only a caller at the depth of the producer's context
+      // can find the producer still unissued, so only it reports the call
+      bool report = (producer_op != nullptr) && (implicit_context != nullptr) &&
+                    (implicit_context->get_depth() == producer_depth);
+      // A size fixed when the producer was created can never be waited for.
+      // One the producer sets as it maps may be known here already and not
+      // on another shard, or not in another run, so it does not count.
+      if (report && (kind == BlockingCall::FUTURE_SIZE))
+      {
+        AutoLock f_lock(future_lock, false /*exclusive*/);
+        if (future_size_set_at_creation)
+          report = false;
+      }
+      if (report)
+        find_blocking_context(context)->wait_on_blocking_call(
+            BlockingCall(kind, coordinate), ready);
+      else if (ready.exists() && !ready.has_triggered())
+        ready.wait();
+    }
+
+    //--------------------------------------------------------------------------
+    /*static*/ TaskContext* FutureImpl::find_blocking_context(
+        TaskContext* creator)
+    //--------------------------------------------------------------------------
+    {
+      legion_assert(implicit_context != nullptr);
+      if (shares_context(implicit_context, creator))
+        return implicit_context;
+      return creator;
+    }
+
+    //--------------------------------------------------------------------------
+    /*static*/ bool FutureImpl::shares_context(
+        const TaskContext* caller, const TaskContext* creator)
+    //--------------------------------------------------------------------------
+    {
+      if ((caller == nullptr) || (creator == nullptr))
+        return false;
+      if (caller == creator)
+        return true;
+      const DistributedID repl_id = caller->get_replication_id();
+      return (repl_id != 0) && (repl_id == creator->get_replication_id());
     }
 
     //--------------------------------------------------------------------------
     const void* FutureImpl::get_metadata(size_t* size)
     //--------------------------------------------------------------------------
     {
-      const RtEvent ready_event = subscribe();
-      if (ready_event.exists() && !ready_event.has_triggered())
-        ready_event.wait();
+      perform_blocking_call(BlockingCall::FUTURE_METADATA, subscribe());
       if (size != nullptr)
         *size = metasize;
       return metadata;
@@ -1197,15 +1253,18 @@ namespace Legion {
             warning.raise();
           }
         }
-        if (block && (context != nullptr) && (implicit_context == context))
-          context->record_blocking_call(coordinate.context_index);
       }
       if (block)
       {
         const RtEvent ready_event = subscribe();
         mark_sampled();
-        if (ready_event.exists() && !ready_event.has_triggered())
-          ready_event.wait();
+        if (internal)
+        {
+          if (ready_event.exists() && !ready_event.has_triggered())
+            ready_event.wait();
+        }
+        else
+          perform_blocking_call(BlockingCall::FUTURE_EMPTINESS, ready_event);
       }
       return empty.load();
     }
@@ -1414,10 +1473,13 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
-    void FutureImpl::set_future_result_size(size_t size, AddressSpaceID source)
+    void FutureImpl::set_future_result_size(
+        size_t size, AddressSpaceID source, bool at_creation)
     //--------------------------------------------------------------------------
     {
       AutoLock f_lock(future_lock);
+      if (at_creation)
+        future_size_set_at_creation = true;
       if (!empty.load() || future_size_set)
         return;
       upper_bound_size = size;
@@ -2092,8 +2154,9 @@ namespace Legion {
         const TaskContext* ctx, ContextCoordinate& coord) const
     //--------------------------------------------------------------------------
     {
-      // If contexts don't match then we don't return the coordinate
-      if (ctx != context)
+      // Only the creating context, or another shard of it, which shares
+      // the future and its coordinate, gets the coordinate
+      if (!shares_context(ctx, context))
         return false;
       // No coordinates if we are an application-generated future
       if (coordinate.context_index == InnerContext::NO_BLOCKING_INDEX)

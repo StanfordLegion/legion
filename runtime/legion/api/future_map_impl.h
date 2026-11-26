@@ -68,7 +68,14 @@ namespace Legion {
           const char* warning_string = nullptr);
       virtual void wait_all_results(
           bool silence_warnings = true, const char* warning_string = nullptr);
+      // The commit event of the producer that waiter has to wait for
+      virtual RtEvent get_producer_commit_event(TaskContext* waiter);
       bool reset_all_futures(void);
+      // Block on this future map through the caller's context, which
+      // reports the call before waiting on ready (see BlockingCall);
+      // point is the one asked for, if any
+      void perform_blocking_call(
+          BlockingCall::Kind kind, const DomainPoint& point, RtEvent ready);
     public:
       void pack_future_map(Serializer& rez, AddressSpaceID target);
       static FutureMap unpack_future_map(
@@ -203,6 +210,11 @@ namespace Legion {
       bool set_sharding_function(ShardingFunction* function, bool own = false);
       RtEvent get_sharding_function_ready(void);
     public:
+      // Shards of one process share this map; each one's copy of the
+      // producer is recorded so a shard waits for its own copy
+      void record_shard_producer(ShardID shard, Operation* producer);
+      virtual RtEvent get_producer_commit_event(TaskContext* waiter) override;
+    public:
       ShardManager* const shard_manager;
       IndexSpaceNode* const shard_domain;
       // Unlike normal future maps, we know these only ever exist on the
@@ -215,6 +227,7 @@ namespace Legion {
       // Whether the future map owns the sharding function
       bool own_sharding_function;
       bool collective_performed;
+      std::map<ShardID, std::pair<Operation*, GenerationID> > shard_producers;
     };
 
     /**

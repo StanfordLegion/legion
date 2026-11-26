@@ -2342,7 +2342,7 @@ namespace Legion {
     AutoCall<Internal::RUNTIME_CONSTRUCT_FUTURE_MAP_CALL> call(
         prov, ctx, __func__);
     return ctx->construct_future_map(
-        domain, futures, call, false, collective, sid, implicit);
+        domain, futures, call, collective, sid, implicit);
   }
 
   //--------------------------------------------------------------------------

@@ -3482,11 +3482,20 @@ namespace Legion {
      * Yield the task to allow other tasks on the processor. In most
      * Legion programs calling this should never be necessary. However,
      * sometimes an application may want to put its own polling loop
-     * inside a task. If it does it may need to yield the processor that
-     * it is running on to allow other tasks to run on that processor.
-     * This can be accomplished by invoking this method. The task will
-     * be pre-empted and other eligible tasks will be permitted to run on
-     * this processor.
+     * inside a task. Such a loop must yield periodically: not necessarily
+     * on every iteration, but after a bounded number of them, since the
+     * yield pre-empts the task and lets other eligible tasks run on the
+     * processor, which is what guarantees forward progress for whatever
+     * the loop is polling for. A yield also issues any operations that
+     * automatic tracing is still holding back, since the loop may depend
+     * on them, and inside an explicit trace it marks the trace as blocking.
+     * In a control-replicated task a yield is a runtime call like any
+     * other: every shard must yield at least once at the same point in
+     * the program (e.g. a do-while loop that yields before testing), after
+     * which further yields from the same call site, before the next
+     * runtime call, are the same program point and their number may
+     * differ between shards. Yields from a different call site, even in
+     * the same loop, are a new program point that every shard must reach.
      */
     void yield(Context ctx);
 

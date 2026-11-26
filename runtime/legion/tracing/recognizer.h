@@ -94,6 +94,13 @@ namespace Legion {
           Operation* op, uint64_t opidx) override;
       virtual bool record_operation_untraceable(
           Operation* op, uint64_t opidx) override;
+    public:
+      // The opidx of the oldest operation the trace cache still buffers (or
+      // of the next one, if none is)
+      uint64_t get_buffered_start(void) const
+      {
+        return watcher.get_buffered_start();
+      }
     private:
       bool check_for_repeats(uint64_t opidx);
       void update_watcher(uint64_t opidx);

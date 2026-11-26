@@ -552,13 +552,15 @@ namespace Legion {
       {
         reduction_future_size = reduction_op->sizeof_rhs;
         reduction_future.impl->set_future_result_size(
-            reduction_op->sizeof_rhs, runtime->address_space);
+            reduction_op->sizeof_rhs, runtime->address_space,
+            true /*at creation*/);
       }
       else if (launcher.future_return_size)
       {
         reduction_future_size = launcher.future_return_size;
         reduction_future.impl->set_future_result_size(
-            *reduction_future_size, runtime->address_space);
+            *reduction_future_size, runtime->address_space,
+            true /*at creation*/);
       }
       // Make sure you do this after making the output regions
       compute_parent_indexes(false /*force*/);
@@ -1658,7 +1660,20 @@ namespace Legion {
     //--------------------------------------------------------------------------
     {
       total_points = launch_space->get_volume();
-      if ((redop == 0) && !elide_future_return)
+      // Inlining bypasses trigger_mapping, including its premapping step.
+      // Set up the reduction targets and identity before any point can
+      // return a value through the normal reduction completion path.
+      if (redop != 0)
+      {
+        // The initial value may still be buffered by automatic tracing,
+        // and premapping needs a local instance to initialize the reduction.
+        if (redop_initial_value.impl != nullptr)
+          redop_initial_value.impl->get_buffer(
+              runtime->runtime_system_memory, nullptr /*size*/,
+              false /*check extent*/, true /*silence warnings*/);
+        premap_task();
+      }
+      else if (!elide_future_return)
         enumerate_futures(index_domain);
       SliceTask* slice = clone_as_slice_task(
           launch_space->handle, current_proc, false /*recurse*/,

@@ -46,7 +46,7 @@ namespace Legion {
       collective = dc;
       const ReductionOp* redop = Runtime::get_reduction_op(collective.redop);
       future.impl->set_future_result_size(
-          redop->sizeof_rhs, runtime->address_space);
+          redop->sizeof_rhs, runtime->address_space, true /*at creation*/);
       if (spy_logging_level > NO_SPY_LOGGING)
       {
         LegionSpy::log_dynamic_collective(ctx->get_unique_id(), unique_op_id);

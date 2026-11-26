@@ -340,11 +340,9 @@ namespace Legion {
           Provenance* provenance) override;
       virtual void end_trace(
           TraceID tid, bool deprecated, Provenance* provenance) override;
-      virtual void record_blocking_call(
-          uint64_t future_coordinate, bool invalidate_trace = true) override;
-      virtual void wait_on_future(FutureImpl* future, RtEvent ready) override;
-      virtual void wait_on_future_map(
-          FutureMapImpl* map, RtEvent ready) override;
+    protected:
+      virtual void record_blocking_call(const BlockingCall& call) override;
+    public:
     public:
       virtual InnerContext* find_top_context(
           InnerContext* previous = nullptr) override;

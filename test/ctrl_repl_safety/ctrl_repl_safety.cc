@@ -21,6 +21,16 @@
 
 using namespace Legion;
 
+// The parameters are one argument :a:b:c:d (later fields optional):
+//   a  every shard launches the same task (1) or shard 0 a different one (0)
+//   b  whether -lg:safe_ctrlrepl is on, so a divergence is expected to abort
+//   c  a blocking call to make (Test::BlockingCall), 0 for none
+//   d  the call is made by every shard (1) or by shard 0 alone (0)
+// A divergent configuration (a=0, or c>0 with d=0) under the checks aborts
+// the Legion process on purpose; the parent still reports a pass, but a
+// launcher such as mpirun reports the abort, so run those by hand with at
+// least two shards, e.g. mpirun -n 2 ctrl_repl_safety :1:1:1:0 -lg:safe_ctrlrepl 1
+
 template<typename T,
          T (FN)(const Task *task,
                 const std::vector<PhysicalRegion> &regions,
@@ -44,10 +54,23 @@ struct Test
     REDOP_INTEGER_ADD,
   };
 
+  // A blocking call some shards make and others may not
+  enum BlockingCall
+  {
+    BLOCKING_NONE,
+    BLOCKING_METADATA,   // Future::get_metadata on the reduced future
+    BLOCKING_SIZE,       // Future::get_untyped_size on a task's future
+    BLOCKING_MAP_POINT,  // FutureMap::get_future on an index launch
+    BLOCKING_REGION,     // PhysicalRegion::wait_until_valid on an inline mapping
+    BLOCKING_YIELD,      // Runtime::yield, a runtime call like the others
+  };
+
   struct Params
   {
     int is_always_positive;
     int is_check_enabled;
+    int blocking_call;  // a BlockingCall
+    int blocking_all;   // every shard makes it, not only shard 0
   };
 
   struct Result
@@ -83,8 +106,8 @@ struct Test
                           Runtime *rt)
   {
     const Params *p = (Params *)task->args;
-    bool pick_positive = p->is_always_positive ||
-                         rt->get_shard_id(ctx, true) == 0;
+    const ShardID shard = rt->get_shard_id(ctx, true);
+    bool pick_positive = p->is_always_positive || shard == 0;
 
     IndexTaskLauncher launcher(pick_positive ? TASK_POSITIVE : TASK_NEGATIVE,
                                Rect<1>(0, TASK_COUNT - 1),
@@ -93,7 +116,55 @@ struct Test
 
     Future f = rt->execute_index_space(ctx, launcher, REDOP_INTEGER_ADD);
 
-    return Result{rt->get_num_shards(ctx, true), f.get_result<int>()};
+    // Every shard makes the same launches; only the blocking call differs
+    IndexTaskLauncher points(TASK_POSITIVE, Rect<1>(0, TASK_COUNT - 1),
+                             UntypedBuffer(), ArgumentMap());
+    FutureMap fm = rt->execute_index_space(ctx, points);
+    TaskLauncher single(TASK_POSITIVE, UntypedBuffer());
+    single.point = Point<1>(0);
+    Future g = rt->execute_task(ctx, single);
+    IndexSpace is = rt->create_index_space(ctx, Rect<1>(0, TASK_COUNT - 1));
+    FieldSpace fs = rt->create_field_space(ctx);
+    rt->create_field_allocator(ctx, fs).allocate_field(sizeof(int), 0);
+    LogicalRegion lr = rt->create_logical_region(ctx, is, fs);
+    InlineLauncher inline_launcher(
+        RegionRequirement(lr, LEGION_READ_WRITE, LEGION_EXCLUSIVE, lr));
+    inline_launcher.requirement.add_field(0);
+    PhysicalRegion pr = rt->map_region(ctx, inline_launcher);
+
+    if (p->blocking_all || shard == 0)
+    {
+      switch (p->blocking_call)
+      {
+        case BLOCKING_METADATA:
+        {
+          size_t size = 0;
+          f.get_metadata(&size);
+          break;
+        }
+        case BLOCKING_SIZE:
+          g.get_untyped_size();
+          break;
+        case BLOCKING_MAP_POINT:
+          fm.get_future(Point<1>(0));
+          break;
+        case BLOCKING_REGION:
+          pr.wait_until_valid(true /*silence warnings*/);
+          break;
+        case BLOCKING_YIELD:
+          rt->yield(ctx);
+          break;
+        default:
+          break;
+      }
+    }
+
+    const Result result{rt->get_num_shards(ctx, true), f.get_result<int>()};
+    rt->unmap_region(ctx, pr);
+    rt->destroy_logical_region(ctx, lr);
+    rt->destroy_field_space(ctx, fs);
+    rt->destroy_index_space(ctx, is);
+    return result;
   }
 
   static int positive(const Task *task,
@@ -121,19 +192,22 @@ struct Test
     return rt->launch_top_level_task(task).get_result<Result>();
   }
 
-  static Params parse(char **argv)
+  static Params parse(int argc, char **argv)
   {
     Params p{};
     // default values
     p.is_always_positive = true;
 
-    for (const char *arg = argv[0]; arg != NULL; arg++)
+    // The parameters are the one argument of the form :a:b[:c[:d]]
+    for (int i = 1; i < argc; i++)
     {
-      if (arg[0] == ':') {
-        sscanf(arg,
-               ":%d:%d",
+      if (argv[i][0] == ':') {
+        sscanf(argv[i],
+               ":%d:%d:%d:%d",
                &p.is_always_positive,
-               &p.is_check_enabled);
+               &p.is_check_enabled,
+               &p.blocking_call,
+               &p.blocking_all);
         break;
       }
     }
@@ -148,12 +222,22 @@ struct Test
       exp_sum += i;
     }
 
-    bool actually_correct = (exp_sum == r->sum);
-    bool expected_correct = (p->is_always_positive || r->shard_count == 1);
-    bool expected_complete = (!p->is_check_enabled || expected_correct);
+    bool divergent_launch = !p->is_always_positive;
+    bool divergent_call =
+        (p->blocking_call != BLOCKING_NONE) && !p->blocking_all;
+    // An aborted run reports no shard count: only the checks abort, and
+    // only on something that diverges between shards
+    if (!r->is_complete)
+      return p->is_check_enabled && (divergent_launch || divergent_call);
 
-    return actually_correct == expected_correct &&
-           expected_complete == r->is_complete;
+    // With one shard nothing can diverge
+    bool replicated = (r->shard_count > 1);
+    bool expected_complete =
+        !p->is_check_enabled ||
+        !((divergent_launch || divergent_call) && replicated);
+    bool actually_correct = (exp_sum == r->sum);
+    bool expected_correct = !(divergent_launch && replicated);
+    return expected_complete && actually_correct == expected_correct;
   }
 };
 
@@ -166,7 +250,7 @@ int main(int argc, char **argv)
     return -1;
   }
 
-  Test::Params params = Test::parse(argv);
+  Test::Params params = Test::parse(argc, argv);
   Test::Result result{0};
 
   pid_t child = fork();
@@ -200,9 +284,12 @@ int main(int argc, char **argv)
 
   printf("TASK_COUNT = %d\n", Test::TASK_COUNT);
 
-  printf("Params(is_always_positive = %d, is_check_enabled = %d)\n",
+  printf("Params(is_always_positive = %d, is_check_enabled = %d, "
+         "blocking_call = %d, blocking_all = %d)\n",
          params.is_always_positive,
-         params.is_check_enabled);
+         params.is_check_enabled,
+         params.blocking_call,
+         params.blocking_all);
 
   printf("Result(shard_count = %zd, sum = %d, is_complete = %d)\n",
          result.shard_count,

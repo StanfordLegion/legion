@@ -1113,9 +1113,43 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
+    void TaskContext::wait_on_blocking_call(
+        const BlockingCall& call, RtEvent ready)
+    //--------------------------------------------------------------------------
+    {
+      record_blocking_call(call);
+      // A result wait is for the producer to commit, which may look bad but
+      // is necessary: its region-tree changes come back to this task only
+      // once the operation can no longer be restarted. This is why waiting
+      // on futures is so strongly discouraged.
+      if (ready.exists() && !ready.has_triggered())
+        ready.wait();
+    }
+
+    //--------------------------------------------------------------------------
+    void TaskContext::wait_on_blocking_call(
+        BlockingCall::Kind kind, ApEvent ready)
+    //--------------------------------------------------------------------------
+    {
+      // A task with no operations of its own has nothing to report, so
+      // the wait is all that remains
+      if (ready.exists())
+      {
+        bool poisoned = false;
+        ready.wait_faultaware(poisoned);
+        if (poisoned)
+          raise_poison_exception();
+      }
+    }
+
+    //--------------------------------------------------------------------------
     void TaskContext::yield(void)
     //--------------------------------------------------------------------------
     {
+      // A polling loop must yield, and what it polls for may depend on work
+      // automatic tracing still holds back, so a yield is reported as a wait
+      // on everything issued so far before the processor is given up
+      wait_on_blocking_call(BlockingCall::YIELD, ApEvent::NO_AP_EVENT);
       const Processor proc = Processor::get_executing_processor();
       if (proc.exists())
       {

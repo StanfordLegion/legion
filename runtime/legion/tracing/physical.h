@@ -83,6 +83,7 @@ namespace Legion {
           std::set<ApEvent>& execution_preconditions, bool has_blocking_call,
           bool has_intermediate_fence);
       void invalidate_equivalence_sets(void) const;
+      static const char* get_nonreplayable_reason(ReplayableStatus status);
     protected:
       bool find_replay_template(
           BeginOp* op, std::set<RtEvent>& map_applied_conditions,

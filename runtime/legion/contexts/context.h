@@ -28,6 +28,7 @@
 #include "legion/api/mapping.h"
 #include "legion/api/output_region_impl.h"
 #include "legion/tools/profiler.h"
+#include "legion/utilities/coordinates.h"
 #include "legion/utilities/resources.h"
 
 namespace Legion {
@@ -422,10 +423,20 @@ namespace Legion {
           Provenance* provenance) = 0;
       virtual void end_trace(
           TraceID tid, bool deprecated, Provenance* provenance) = 0;
-      virtual void record_blocking_call(
-          uint64_t future_coordinate, bool invalidate_trace = true) = 0;
-      virtual void wait_on_future(FutureImpl* future, RtEvent ready) = 0;
-      virtual void wait_on_future_map(FutureMapImpl* map, RtEvent ready) = 0;
+      // The one way for the application to block in this context: report
+      // the call (tracing, control replication checks), then wait on ready
+      // if it has not triggered. Reported on every call, so that the
+      // reports depend on program order and not on what is already ready.
+      virtual void wait_on_blocking_call(
+          const BlockingCall& call, RtEvent ready);
+      // The same for a wait on an application event (a phase barrier, a
+      // lock, a handshake, or no event at all for a yield), which can be
+      // poisoned and cannot name the operation it depends on: the call
+      // counts as a wait on everything issued so far
+      virtual void wait_on_blocking_call(
+          BlockingCall::Kind kind, ApEvent ready);
+    protected:
+      virtual void record_blocking_call(const BlockingCall& call) = 0;
     public:
       // Override by RemoteTask and TopLevelTask
       virtual InnerContext* find_top_context(
@@ -537,7 +548,7 @@ namespace Legion {
     public:
       void bind(void);
       void unbind(void);
-      void yield(void);
+      virtual void yield(void);
       void record_asynchronous_effect(ApEvent effect, const char* provenance);
       void concurrent_task_barrier(void);
     public:

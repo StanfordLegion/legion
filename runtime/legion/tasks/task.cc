@@ -636,6 +636,16 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
+    bool TaskOp::has_inline_waits(void) const
+    //--------------------------------------------------------------------------
+    {
+      for (const Future& future : futures)
+        if (future.impl != nullptr)
+          return true;
+      return !wait_barriers.empty() || !grants.empty() || is_predicated_op();
+    }
+
+    //--------------------------------------------------------------------------
     bool TaskOp::select_task_options(bool prioritize)
     //--------------------------------------------------------------------------
     {

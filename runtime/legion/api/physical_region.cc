@@ -440,7 +440,6 @@ namespace Legion {
               << "where they were made.";
         error.raise();
       }
-      context->record_blocking_call(blocking_index);
       if (runtime->runtime_warnings && !silence_warnings &&
           (context != nullptr) && !context->is_leaf_context())
       {
@@ -470,23 +469,23 @@ namespace Legion {
           warning.raise();
         }
       }
-      if (mapped_event.exists() && !mapped_event.has_triggered())
+      if (warn && !silence_warnings && (source != nullptr) &&
+          mapped_event.exists() && !mapped_event.has_triggered())
       {
-        if (warn && !silence_warnings && (source != nullptr))
-        {
-          Warning warning;
-          warning
-              << "Request for " << source
-              << " was performed on a physical region "
-              << "in task " << *context
-              << " without first waiting for the physical "
-              << "region to be valid. Legion is performing the wait for you. "
-              << "Warning string: "
-              << ((warning_string == nullptr) ? "" : warning_string);
-          warning.raise();
-        }
-        mapped_event.wait();
+        Warning warning;
+        warning << "Request for " << source
+                << " was performed on a physical region "
+                << "in task " << *context
+                << " without first waiting for the physical "
+                << "region to be valid. Legion is performing the wait for you. "
+                << "Warning string: "
+                << ((warning_string == nullptr) ? "" : warning_string);
+        warning.raise();
       }
+      context->wait_on_blocking_call(
+          BlockingCall(
+              BlockingCall::REGION_VALID, ContextCoordinate(blocking_index)),
+          mapped_event);
       // If we've already gone through this process we're good
       if (valid)
         return;
@@ -703,26 +702,13 @@ namespace Legion {
     //--------------------------------------------------------------------------
     void PhysicalRegionImpl::get_memories(
         std::set<Memory>& memories, bool silence_warnings,
-        const char* warning_string) const
+        const char* warning_string)
     //--------------------------------------------------------------------------
     {
-      if (mapped_event.exists() && !mapped_event.has_triggered())
-      {
-        if (runtime->runtime_warnings && !silence_warnings)
-        {
-          Warning warning;
-          warning
-              << "Request for 'get_memories' was performed on a physical "
-                 "region "
-              << "in task " << *context
-              << " without first waiting for the physical "
-              << "region to be valid. Legion is performing the wait for you. "
-              << "Warning string: "
-              << ((warning_string == nullptr) ? "" : warning_string);
-          warning.raise();
-        }
-        mapped_event.wait();
-      }
+      // A blocking call like any other wait for the mapping
+      wait_until_valid(
+          silence_warnings, warning_string, runtime->runtime_warnings,
+          "get_memories");
       const InstanceSet& instances = references;
       for (unsigned idx = 0; idx < instances.size(); idx++)
         memories.insert(instances[idx].get_memory());
@@ -760,22 +746,10 @@ namespace Legion {
               << ".";
         error.raise();
       }
-      if (mapped_event.exists() && !mapped_event.has_triggered())
-      {
-        if (runtime->runtime_warnings && !silence_warnings)
-        {
-          Warning warning;
-          warning
-              << "Request for 'get_piece_iterator' was performed on a "
-              << "physical region in task " << *context
-              << " without first waiting "
-              << "for the physical region to be valid. Legion is performing "
-              << "the wait for you. Warning string: "
-              << ((warning_string == nullptr) ? "" : warning_string);
-          warning.raise();
-        }
-        mapped_event.wait();
-      }
+      // A blocking call like any other wait for the mapping
+      wait_until_valid(
+          silence_warnings, warning_string, runtime->runtime_warnings,
+          "get_piece_iterator");
       const InstanceSet& instances = references;
       for (unsigned idx = 0; idx < instances.size(); idx++)
       {

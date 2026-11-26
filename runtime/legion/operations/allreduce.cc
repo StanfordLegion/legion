@@ -54,7 +54,7 @@ namespace Legion {
           runtime->get_available_distributed_id(), get_provenance(), this));
       if (serdez_redop_fns == nullptr)
         result.impl->set_future_result_size(
-            redop->sizeof_rhs, runtime->address_space);
+            redop->sizeof_rhs, runtime->address_space, true /*at creation*/);
       this->initial_value = initial_value;
 
       mapper_id = map_id;

@@ -73,7 +73,7 @@ namespace Legion {
       void get_references(InstanceSet& instances) const;
       void get_memories(
           std::set<Memory>& memories, bool silence_warnings,
-          const char* warning_string) const;
+          const char* warning_string);
       void get_fields(std::vector<FieldID>& fields) const;
     public:
       void get_bounds(void* realm_is, TypeTag type_tag);
