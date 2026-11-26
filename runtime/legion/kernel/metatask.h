@@ -36,6 +36,7 @@ namespace Legion {
   __op__(LG_DEFERRED_MAPPED_ID, InnerContext::DeferredMappedArgs, "Deferred Mapping Pipeline Stage") \
   __op__(LG_TRIGGER_OP_ID, Operation::TriggerOpArgs, "Deferred Operation Mapping") \
   __op__(LG_TRIGGER_TASK_ID, TaskOp::TriggerTaskArgs, "Deferred Task Mapping") \
+  __op__(LG_DEFER_INLINE_TASK_ID, PointTask::DeferInlineArgs, "Deferred Point Inlining") \
   __op__(LG_DEFER_MAPPER_SCHEDULER_TASK_ID, ProcessorManager::DeferMapperSchedulerArgs, "Deferred Mapper Scheduler") \
   __op__(LG_CONTRIBUTE_COLLECTIVE_ID, FutureImpl::ContributeCollectiveArgs, "Deferred Future Contribute Collective") \
   __op__(LG_FUTURE_CALLBACK_TASK_ID, FutureImpl::FutureCallbackArgs, "Deferred Future Callback") \

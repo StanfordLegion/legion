@@ -38,6 +38,27 @@ namespace Legion {
     public:
       PointTask& operator=(const PointTask& rhs) = delete;
     public:
+      struct InliningState : public Collectable {
+        InliningState(VariantImpl* v, const std::deque<InstanceSet>& parent)
+          : variant(v), parent_regions(parent)
+        { }
+        VariantImpl* const variant;
+        const std::deque<InstanceSet> parent_regions;
+      };
+      struct DeferInlineArgs : public LgTaskArgs<DeferInlineArgs> {
+        static constexpr LgTaskID TASK_ID = LG_DEFER_INLINE_TASK_ID;
+        DeferInlineArgs(void) = default;
+        DeferInlineArgs(PointTask* p, InliningState* s, DistributedID ctx)
+          : LgTaskArgs<DeferInlineArgs>(false, false), point(p), state(s)
+        {
+          enclosing_context = ctx;
+          unique_op_id = p->get_unique_op_id();
+        }
+        void execute(void) const;
+        PointTask* point;
+        InliningState* state;
+      };
+    public:
       virtual void activate(void) override;
       virtual void deactivate(bool free = true) override;
       virtual Operation* get_origin_operation(void) override;
@@ -168,9 +189,7 @@ namespace Legion {
               LogicalRegion, CollectiveViewCreatorBase::CollectiveRendezvous>&
               rendezvous) override;
     public:
-      bool has_remaining_inlining_dependences(
-          std::map<PointTask*, unsigned>& remaining,
-          std::map<RtEvent, std::vector<PointTask*> >& event_deps) const;
+      void defer_inlining(InliningState* state, RtEvent ready);
       void complete_point_projection(void);
     protected:
       friend class SliceTask;

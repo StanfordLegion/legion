@@ -382,6 +382,27 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
+    /*static*/ const char* PhysicalTrace::get_nonreplayable_reason(
+        ReplayableStatus status)
+    //--------------------------------------------------------------------------
+    {
+      switch (status)
+      {
+        case NOT_REPLAYABLE_BLOCKING:
+          return "blocking call";
+        case NOT_REPLAYABLE_VIRTUAL:
+          return "virtual mapping";
+        case NOT_REPLAYABLE_NON_LEAF:
+          return "non-leaf task variant";
+        case NOT_REPLAYABLE_VARIABLE_RETURN:
+          return "variable task return size";
+        default:
+          // Replayable templates and mapper refusals are never reported
+          std::abort();
+      }
+    }
+
+    //--------------------------------------------------------------------------
     bool PhysicalTrace::complete_recording(
         CompleteOp* op, std::set<RtEvent>& map_applied_conditions,
         std::set<ApEvent>& execution_postconditions, bool has_blocking_call)
@@ -463,8 +484,7 @@ namespace Legion {
                     << ") will not be memoized for the rest of execution. The "
                        "most recent template "
                     << "was not replayable for the following reason: "
-                    << ((status == NOT_REPLAYABLE_BLOCKING) ? "blocking call" :
-                                                              "virtual mapping")
+                    << get_nonreplayable_reason(status)
                     << ". Please change the mapper to stop making memoization "
                        "requests.";
             warning.raise();

@@ -81,7 +81,9 @@ namespace Legion {
         Operation* op, uint64_t opidx)
     //--------------------------------------------------------------------------
     {
-      log_auto_trace.debug() << "Encountered untraceable operation: " << *op;
+      // Blocking calls and explicit traces interrupt traces with no operation
+      if (op != nullptr)
+        log_auto_trace.debug() << "Encountered untraceable operation: " << *op;
       // When encountering a non-traceable operation, insert a
       // dummy hash value into the trace identifier so that the
       // traces it finds don't span across these operations.

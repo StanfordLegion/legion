@@ -91,7 +91,7 @@ namespace Legion {
         next_created_index(0), context_configuration(config),
         parent_req_indexes(parent_indexes), virtual_mapped(virt_mapped),
         total_children_count(0), next_blocking_index(0),
-        outstanding_prepipeline_tasks(0),
+        hold_unordered_ops(false), outstanding_prepipeline_tasks(0),
         enqueue_task_comp_queue(CompletionQueue::NO_QUEUE),
         trigger_execution_comp_queue(CompletionQueue::NO_QUEUE),
         deferred_execution_comp_queue(CompletionQueue::NO_QUEUE),
@@ -99,10 +99,11 @@ namespace Legion {
         deferred_completion_comp_queue(CompletionQueue::NO_QUEUE),
         deferred_commit_comp_queue(CompletionQueue::NO_QUEUE),
         current_trace(nullptr), previous_trace(nullptr),
-        physical_trace_replay_status(0), outstanding_subtasks(0),
-        pending_subtasks(0), pending_frames(0), currently_active_context(false),
-        outstanding_commit_task(false), current_mapping_fence(nullptr),
-        current_mapping_fence_gen(0), current_mapping_fence_index(0),
+        physical_trace_replay_status(0), frame_wait_deferred(false),
+        outstanding_subtasks(0), pending_subtasks(0), pending_frames(0),
+        currently_active_context(false), outstanding_commit_task(false),
+        current_mapping_fence(nullptr), current_mapping_fence_gen(0),
+        current_mapping_fence_index(0),
         current_execution_fence_event(exec_fence),
         current_execution_fence_index(0), last_implicit_creation(nullptr),
         last_implicit_creation_gen(0), current_priority(task_priority)
@@ -6304,19 +6305,36 @@ namespace Legion {
     void InnerContext::complete_frame(Provenance* provenance)
     //--------------------------------------------------------------------------
     {
+      complete_frame_internal(provenance);
+    }
+
+    //--------------------------------------------------------------------------
+    void InnerContext::complete_frame_internal(Provenance* provenance)
+    //--------------------------------------------------------------------------
+    {
       FrameOp* frame_op = runtime->get_operation<FrameOp>();
       frame_op->initialize(this, provenance);
       RtEvent wait_on;
       if (context_configuration.max_outstanding_frames > 0)
       {
+        // Inside a replaying trace no frame can commit before every
+        // operation of the trace is issued, so the trace's frames all go
+        // out and end_trace throttles for them
+        const bool replaying = is_replaying_physical_trace();
         AutoLock child_lock(child_op_lock);
         frame_ops.emplace_back(frame_op);
         legion_assert(
-            frame_ops.size() <=
-            (size_t)context_configuration.max_outstanding_frames);
-        if (frame_ops.size() ==
+            replaying || frame_wait_deferred ||
+            (frame_ops.size() <=
+             (size_t)context_configuration.max_outstanding_frames));
+        if (frame_ops.size() >=
             (size_t)context_configuration.max_outstanding_frames)
-          wait_on = frame_ops.front()->get_commit_event();
+        {
+          if (replaying)
+            frame_wait_deferred = true;
+          else
+            wait_on = frame_ops.front()->get_commit_event();
+        }
       }
       add_to_dependence_queue(frame_op);
       if (wait_on.exists())
@@ -6654,8 +6672,11 @@ namespace Legion {
         dependence_queue.emplace_back(op);
         // Insert any unordered operations now as long as we aren't
         // doing program order execution, if we're doing program order
-        // execution then we'll do that after running this operation
-        if (!commit_event.exists())
+        // execution then we'll do that after running this operation.
+        // Not behind an operation the automatic tracer issues from its
+        // buffer, which may precede them in program order: the tracer
+        // inserts them once its buffer has drained
+        if (!commit_event.exists() && !hold_unordered_ops)
           insert_unordered_ops(d_lock);
       }
       if (issue_task)
@@ -6668,7 +6689,8 @@ namespace Legion {
         commit_event.wait();
         // Now do our insertion of any unordered operations
         AutoLock d_lock(dependence_lock);
-        insert_unordered_ops(d_lock);
+        if (!hold_unordered_ops)
+          insert_unordered_ops(d_lock);
       }
       return true;
     }
@@ -8112,6 +8134,17 @@ namespace Legion {
         Provenance* provenance)
     //--------------------------------------------------------------------------
     {
+      begin_trace_internal(
+          tid, logical_only, static_trace, trees, deprecated, provenance);
+    }
+
+    //--------------------------------------------------------------------------
+    void InnerContext::begin_trace_internal(
+        TraceID tid, bool logical_only, bool static_trace,
+        const std::set<RegionTreeID>* trees, bool deprecated,
+        Provenance* provenance)
+    //--------------------------------------------------------------------------
+    {
       if (runtime->no_tracing)
         return;
       if (runtime->no_physical_tracing)
@@ -8238,11 +8271,40 @@ namespace Legion {
       current_trace = nullptr;
       if (spy_logging_level > LIGHT_SPY_LOGGING)
         tracing_replay_event = ApEvent::NO_AP_EVENT;
+      // The frames of the trace are all issued now, so the throttling that
+      // complete_frame postponed happens here, oldest frame first, until
+      // the next frame may be issued again
+      if (frame_wait_deferred)
+      {
+        frame_wait_deferred = false;
+        while (true)
+        {
+          RtEvent wait_on;
+          {
+            AutoLock child_lock(child_op_lock);
+            if (frame_ops.size() <
+                (size_t)context_configuration.max_outstanding_frames)
+              break;
+            wait_on = frame_ops.front()->get_commit_event();
+          }
+          wait_on.wait();
+        }
+      }
     }
 
     //--------------------------------------------------------------------------
-    void InnerContext::record_blocking_call(
-        uint64_t blocking_index, bool invalidate_trace)
+    void InnerContext::wait_on_blocking_call(
+        BlockingCall::Kind kind, ApEvent ready)
+    //--------------------------------------------------------------------------
+    {
+      const BlockingCall call(kind, ContextCoordinate(next_blocking_index));
+      legion_assert(!call.has_producer());
+      wait_on_blocking_call(call, RtEvent::NO_RT_EVENT);
+      TaskContext::wait_on_blocking_call(kind, ready);
+    }
+
+    //--------------------------------------------------------------------------
+    void InnerContext::record_blocking_call(const BlockingCall& call)
     //--------------------------------------------------------------------------
     {
       // It's only a blocking call if the wait occurs from an operation
@@ -8250,7 +8312,8 @@ namespace Legion {
       // were produced before the trace or in the case of inline mappings
       // we know those operations are not traceable so they had to be
       // issued before we started capturing the trace
-      if ((current_trace != nullptr) && invalidate_trace &&
+      const uint64_t blocking_index = call.coordinate.context_index;
+      if ((current_trace != nullptr) && call.invalidates_trace() &&
           (blocking_index != NO_BLOCKING_INDEX) &&
           (current_trace_blocking_index <= blocking_index))
       {
@@ -8269,26 +8332,6 @@ namespace Legion {
         else
           current_trace->record_blocking_call();
       }
-    }
-
-    //--------------------------------------------------------------------------
-    void InnerContext::wait_on_future(FutureImpl* future, RtEvent ready)
-    //--------------------------------------------------------------------------
-    {
-      // This may look really bad that we're waiting for the producer
-      // operation to commit, but that is absolutely necessary
-      // to make sure all the region tree changes are captured and
-      // propagated back up to the parent task which cannot happen until
-      // we know the operation is not going to be restarted. This is why
-      // it is so bad to wait on futures and we strongly discourage it.
-      ready.wait();
-    }
-
-    //--------------------------------------------------------------------------
-    void InnerContext::wait_on_future_map(FutureMapImpl* map, RtEvent ready)
-    //--------------------------------------------------------------------------
-    {
-      ready.wait();
     }
 
     //--------------------------------------------------------------------------
@@ -9928,6 +9971,21 @@ namespace Legion {
         const void* metadataptr, size_t metadatasize, ApEvent effects)
     //--------------------------------------------------------------------------
     {
+      end_task_internal(
+          res, res_size, owned, deferred_result_instance, callback_functor,
+          resource, freefunc, metadataptr, metadatasize, effects);
+    }
+
+    //--------------------------------------------------------------------------
+    void InnerContext::end_task_internal(
+        const void* res, size_t res_size, bool owned,
+        PhysicalInstance deferred_result_instance,
+        FutureFunctor* callback_functor,
+        const Realm::ExternalInstanceResource* resource,
+        void (*freefunc)(const Realm::ExternalInstanceResource&),
+        const void* metadataptr, size_t metadatasize, ApEvent effects)
+    //--------------------------------------------------------------------------
+    {
       if (overhead_profiler != nullptr)
       {
         const long long current = Realm::Clock::current_time_in_nanoseconds();
@@ -10263,6 +10321,15 @@ namespace Legion {
     //--------------------------------------------------------------------------
     {
       LegionSpy::log_inline_task(child->get_unique_id());
+      // The child waits in this thread for its futures, barriers, grants or
+      // predicate before the application issues anything else: a buffered
+      // producer of one of them must be issued first, and no trace replayed.
+      if (child->has_inline_waits())
+        wait_on_blocking_call(
+            BlockingCall(
+                BlockingCall::INLINE_CHILD,
+                ContextCoordinate(next_blocking_index)),
+            RtEvent::NO_RT_EVENT);
       // Check to see if the child is predicated
       // If it is wait for it to resolve
       if (child->is_predicated_op())

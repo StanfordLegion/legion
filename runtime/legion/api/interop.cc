@@ -15,6 +15,7 @@
 
 #include "legion/kernel/runtime.h"
 #include "legion/api/interop_impl.h"
+#include "legion/contexts/context.h"
 #include "legion/api/sync.h"
 #include "legion/utilities/collectives.h"
 #include "legion/utilities/provenance.h"
@@ -360,16 +361,27 @@ namespace Legion {
         error.raise();
       }
       // Wait for Legion to be ready to run
-      // No need to avoid being drafted by the
-      // Realm runtime here
-      legion_wait_barrier.wait_faultignorant();
+      wait_for_external(legion_wait_barrier);
       // Now we can advance our wait barrier
       legion_wait_barrier = legion_next_barrier;
       Runtime::advance_barrier(legion_next_barrier);
       // Check to see if we're out of generations and need to wait for the
       // external side to catch up and give us a new barrier
       if (!legion_next_barrier.exists())
-        legion_wait_barrier.wait_faultignorant();
+        wait_for_external(legion_wait_barrier);
+    }
+
+    //--------------------------------------------------------------------------
+    /*static*/ void HandshakeImpl::wait_for_external(ApBarrier barrier)
+    //--------------------------------------------------------------------------
+    {
+      // Inside a task the wait is a blocking call: the external side may
+      // be waiting for Legion tasks that automatic tracing still holds back
+      if (implicit_context != nullptr)
+        implicit_context->wait_on_blocking_call(
+            BlockingCall::HANDSHAKE, barrier);
+      else
+        barrier.wait_faultignorant();
     }
 
     //--------------------------------------------------------------------------
@@ -410,7 +422,7 @@ namespace Legion {
       // Check to see if we're out of generations and need to wait for the
       // external side to catch up and give us a new barrier
       if (!legion_next_barrier.exists())
-        legion_wait_barrier.wait_faultignorant();
+        wait_for_external(legion_wait_barrier);
     }
 
     /////////////////////////////////////////////////////////////

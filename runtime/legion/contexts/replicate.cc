@@ -132,11 +132,9 @@ namespace Legion {
         returned_resource_mapped_barrier.destroy_barrier();
       if (returned_resource_execution_barrier.exists())
         returned_resource_execution_barrier.destroy_barrier();
-      if (minimize_repeats_collective != nullptr)
-      {
-        minimize_repeats_collective->wait_all_reduce();
-        delete minimize_repeats_collective;
-      }
+      // Finished in end_task: alive here it would have kept this context
+      // alive through its registration with the shard manager
+      legion_assert(minimize_repeats_collective == nullptr);
       // The launch space nodes are destroyed by end_task, only the cached
       // entries themselves need freeing here.
       for (AttachLaunchSpace* space : index_attach_launch_spaces) delete space;
@@ -875,6 +873,20 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
+    /*static*/ void ReplicateContext::hash_blocking_call(
+        HashVerifier& hasher, const BlockingCall& call)
+    //--------------------------------------------------------------------------
+    {
+      // Named after the kind, so a mismatch reports what each shard did
+      hasher.hash(call.kind, call.get_kind_name());
+      hasher.hash(call.coordinate.context_index, "coordinate");
+      for (int idx = 0; idx < call.coordinate.index_point.get_dim(); idx++)
+        hasher.hash(call.coordinate.index_point[idx], "coordinate");
+      for (int idx = 0; idx < call.point.get_dim(); idx++)
+        hasher.hash(call.point[idx], "point");
+    }
+
+    //--------------------------------------------------------------------------
     /*static*/ void ReplicateContext::hash_index_space_requirements(
         HashVerifier& hasher, const std::vector<IndexSpaceRequirement>& reqs)
     //--------------------------------------------------------------------------
@@ -1186,6 +1198,8 @@ namespace Legion {
         bool verify_every_call)
     //--------------------------------------------------------------------------
     {
+      // Any verified call ends a run of yields (see record_blocking_call)
+      last_yield_backtrace = Realm::Backtrace();
       VerifyReplicableExchange exchange(COLLECTIVE_LOC_82, this);
       const VerifyReplicableExchange::ShardHashes& hashes =
           exchange.exchange(hash);
@@ -5446,6 +5460,7 @@ namespace Legion {
       if (minimize_repeats_collective != nullptr)
       {
         result = minimize_repeats_collective->get_result();
+        delete minimize_repeats_collective;
         legion_assert(result <= ready);
         ready -= result;
         double_wait_interval = (result == 0);
@@ -7134,6 +7149,17 @@ namespace Legion {
         if (hasher.verify(__func__))
           break;
       }
+      begin_trace_internal(
+          tid, logical_only, static_trace, trees, deprecated, provenance);
+    }
+
+    //--------------------------------------------------------------------------
+    void ReplicateContext::begin_trace_internal(
+        TraceID tid, bool logical_only, bool static_trace,
+        const std::set<RegionTreeID>* trees, bool deprecated,
+        Provenance* provenance)
+    //--------------------------------------------------------------------------
+    {
       if (runtime->no_tracing)
         return;
       if (runtime->no_physical_tracing)
@@ -7217,39 +7243,73 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
-    void ReplicateContext::wait_on_future(FutureImpl* future, RtEvent ready)
+    void ReplicateContext::complete_frame(Provenance* provenance)
     //--------------------------------------------------------------------------
     {
+      // Checked here and not as a blocking call: whether complete_frame
+      // waits depends on how many frames are still outstanding
       for (int i = 0; runtime->safe_control_replication && (i < 2); i++)
       {
-        HashVerifier hasher(this, runtime->safe_control_replication > 1, i > 0);
-        hasher.hash(REPLICATE_FUTURE_WAIT, __func__);
-        hash_future(
-            hasher, runtime->safe_control_replication, Future(future),
-            "future");
+        HashVerifier hasher(
+            this, runtime->safe_control_replication > 1, i > 0, provenance);
+        hasher.hash(REPLICATE_COMPLETE_FRAME, __func__);
         if (hasher.verify(__func__))
           break;
       }
-      const RtBarrier wait_bar = get_next_future_wait_barrier();
-      runtime->phase_barrier_arrive(wait_bar, 1 /*count*/, ready);
-      wait_bar.wait();
+      InnerContext::complete_frame(provenance);
     }
 
     //--------------------------------------------------------------------------
-    void ReplicateContext::wait_on_future_map(FutureMapImpl* map, RtEvent ready)
+    void ReplicateContext::record_blocking_call(const BlockingCall& call)
     //--------------------------------------------------------------------------
     {
-      for (int i = 0; runtime->safe_control_replication && (i < 2); i++)
+      // The report is made before any test of whether the call would block,
+      // so every shard reports the same sequence of calls and a shard
+      // making one of its own is caught here rather than left hanging.
+      // A polling loop makes a timing-dependent number of yields, so the
+      // shards need only agree on making at least one at each program
+      // point: consecutive yields from the same place are verified once.
+      // The place is the backtrace of program counters, which tells yield
+      // loops at different source locations apart within this process.
+      if (runtime->safe_control_replication)
       {
-        HashVerifier hasher(this, runtime->safe_control_replication > 1, i > 0);
-        hasher.hash(REPLICATE_FUTURE_MAP_WAIT_ALL_FUTURES, __func__);
-        hash_future_map(hasher, FutureMap(map), "future map");
-        if (hasher.verify(__func__))
-          break;
+        Realm::Backtrace backtrace;
+        if (call.kind == BlockingCall::YIELD)
+        {
+          backtrace.capture_backtrace();
+          legion_assert(!backtrace.empty());
+        }
+        if (backtrace.empty() || !(backtrace == last_yield_backtrace))
+          for (int i = 0; i < 2; i++)
+          {
+            HashVerifier hasher(
+                this, runtime->safe_control_replication > 1, i > 0);
+            hasher.hash(REPLICATE_BLOCKING_CALL, __func__);
+            hash_blocking_call(hasher, call);
+            if (hasher.verify(__func__))
+              break;
+          }
+        last_yield_backtrace = backtrace;
       }
-      const RtBarrier wait_bar = get_next_future_wait_barrier();
-      runtime->phase_barrier_arrive(wait_bar, 1 /*count*/, ready);
-      wait_bar.wait();
+      InnerContext::record_blocking_call(call);
+    }
+
+    //--------------------------------------------------------------------------
+    void ReplicateContext::wait_on_blocking_call(
+        const BlockingCall& call, RtEvent ready)
+    //--------------------------------------------------------------------------
+    {
+      record_blocking_call(call);
+      if (call.waits_for_commit())
+      {
+        // Each shard's copy of the producer returns the region-tree changes
+        // of its own points, so wait for all of them, triggered or not
+        const RtBarrier wait_bar = get_next_future_wait_barrier();
+        runtime->phase_barrier_arrive(wait_bar, 1 /*count*/, ready);
+        wait_bar.wait();
+      }
+      else if (ready.exists() && !ready.has_triggered())
+        ready.wait();
     }
 
     //--------------------------------------------------------------------------
@@ -7274,6 +7334,21 @@ namespace Legion {
         if (hasher.verify(__func__))
           break;
       }
+      end_task_internal(
+          res, res_size, owned, deferred_result_instance, callback_functor,
+          resource, freefunc, metadataptr, metadatasize, effects);
+    }
+
+    //--------------------------------------------------------------------------
+    void ReplicateContext::end_task_internal(
+        const void* res, size_t res_size, bool owned,
+        PhysicalInstance deferred_result_instance,
+        FutureFunctor* callback_functor,
+        const Realm::ExternalInstanceResource* resource,
+        void (*freefunc)(const Realm::ExternalInstanceResource& resource),
+        const void* metadataptr, size_t metadatasize, ApEvent effects)
+    //--------------------------------------------------------------------------
+    {
       if (!index_attach_launch_spaces.empty())
       {
         // Each shard created its own attach launch space outside the
@@ -7284,7 +7359,16 @@ namespace Legion {
               space->launch_space->handle, false /*unordered*/,
               true /*recurse*/, nullptr /*provenance*/);
       }
-      InnerContext::end_task(
+      // The automatic tracer's last repeat all-reduce is still outstanding
+      // here; finish it now, as a registered collective keeps the shard
+      // manager, and with it this context and its traces, alive
+      if (minimize_repeats_collective != nullptr)
+      {
+        minimize_repeats_collective->wait_all_reduce();
+        delete minimize_repeats_collective;
+        minimize_repeats_collective = nullptr;
+      }
+      InnerContext::end_task_internal(
           res, res_size, owned, deferred_result_instance, callback_functor,
           resource, freefunc, metadataptr, metadatasize, effects);
     }
@@ -7468,6 +7552,68 @@ namespace Legion {
           this, previous_trace, prov,
           (traces.find(previous_trace->tid) == traces.end()));
       return op;
+    }
+
+    //--------------------------------------------------------------------------
+    Predicate ReplicateContext::create_predicate(
+        const Future& f, Provenance* provenance)
+    //--------------------------------------------------------------------------
+    {
+      for (int i = 0;
+           runtime->safe_control_replication && (i < 2) &&
+           ((current_trace == nullptr) || !current_trace->is_fixed());
+           i++)
+      {
+        HashVerifier hasher(
+            this, runtime->safe_control_replication > 1, i > 0, provenance);
+        hasher.hash(REPLICATE_CREATE_PREDICATE, __func__);
+        hash_future(hasher, runtime->safe_control_replication, f, "future");
+        if (hasher.verify(__func__))
+          break;
+      }
+      return InnerContext::create_predicate(f, provenance);
+    }
+
+    //--------------------------------------------------------------------------
+    Predicate ReplicateContext::predicate_not(
+        const Predicate& p, Provenance* provenance)
+    //--------------------------------------------------------------------------
+    {
+      for (int i = 0;
+           runtime->safe_control_replication && (i < 2) &&
+           ((current_trace == nullptr) || !current_trace->is_fixed());
+           i++)
+      {
+        HashVerifier hasher(
+            this, runtime->safe_control_replication > 1, i > 0, provenance);
+        hasher.hash(REPLICATE_PREDICATE_NOT, __func__);
+        hash_predicate(hasher, p, "predicate");
+        if (hasher.verify(__func__))
+          break;
+      }
+      return InnerContext::predicate_not(p, provenance);
+    }
+
+    //--------------------------------------------------------------------------
+    Predicate ReplicateContext::create_predicate(
+        const PredicateLauncher& launcher, Provenance* provenance)
+    //--------------------------------------------------------------------------
+    {
+      for (int i = 0;
+           runtime->safe_control_replication && (i < 2) &&
+           ((current_trace == nullptr) || !current_trace->is_fixed());
+           i++)
+      {
+        HashVerifier hasher(
+            this, runtime->safe_control_replication > 1, i > 0, provenance);
+        hasher.hash(REPLICATE_COMBINE_PREDICATES, __func__);
+        hasher.hash(launcher.and_op, "and_op");
+        for (const Predicate& pred : launcher.predicates)
+          hash_predicate(hasher, pred, "predicates");
+        if (hasher.verify(__func__))
+          break;
+      }
+      return InnerContext::create_predicate(launcher, provenance);
     }
 
     //--------------------------------------------------------------------------

@@ -44,6 +44,9 @@ namespace Legion {
       void advance_legion_handshake(void);
       void record_external_handshake(Provenance* provenance);
     private:
+      // Wait for the external side, as a blocking call inside a task
+      static void wait_for_external(ApBarrier barrier);
+    private:
       const bool init_in_ext;
     private:
       // Whether the legion side is in split mode execution or not

@@ -429,6 +429,21 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
+    bool MultiTask::has_inline_waits(void) const
+    //--------------------------------------------------------------------------
+    {
+      // Reduction premapping may wait for the initial value even when the
+      // point bodies have no future arguments of their own.
+      if (TaskOp::has_inline_waits() || !point_futures.empty() ||
+          (redop_initial_value.impl != nullptr))
+        return true;
+      // Point arguments frozen from a future map come from its producer
+      return (point_arguments.impl != nullptr) &&
+             (point_arguments.impl->blocking_index !=
+              InnerContext::NO_BLOCKING_INDEX);
+    }
+
+    //--------------------------------------------------------------------------
     bool MultiTask::is_pointwise_analyzable(void) const
     //--------------------------------------------------------------------------
     {

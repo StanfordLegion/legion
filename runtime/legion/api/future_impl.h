@@ -195,6 +195,22 @@ namespace Legion {
           const char* warning_string = nullptr, bool internal = false);
       size_t get_untyped_size(void);
       const void* get_metadata(size_t* metasize);
+      // Block on this future through the caller's context, which reports
+      // the call before waiting on ready (see BlockingCall)
+      void perform_blocking_call(BlockingCall::Kind kind, RtEvent ready);
+      // The context to tell about a wait on a future or future map that
+      // creator made: the caller's own if it is another shard of the same
+      // replicated task (the shards of one node share futures and future
+      // maps, and each has its own copy of the producer, with the same
+      // blocking index), otherwise creator. A caller in another thread (a
+      // future passed between implicit top-level tasks) then runs the
+      // creator's automatic tracing without synchronization, as wait
+      // always has.
+      static TaskContext* find_blocking_context(TaskContext* creator);
+      // Whether caller may use a future or future map that creator made:
+      // the same context, or another shard of the same replicated task
+      static bool shares_context(
+          const TaskContext* caller, const TaskContext* creator);
       // A special function for predicates to peek
       // at the boolean value of a future if it is set
       // Must have called request internal buffer first and event must trigger
@@ -240,7 +256,10 @@ namespace Legion {
     public:
       void register_dependence(Operation* consumer_op);
       void register_remote(AddressSpaceID sid);
-      void set_future_result_size(size_t size, AddressSpaceID source);
+      // at_creation: set by the producer as it is created (a reduction's
+      // size), so already when the application receives this future
+      void set_future_result_size(
+          size_t size, AddressSpaceID source, bool at_creation = false);
       void record_subscription(AddressSpaceID subscriber, bool need_lock);
     protected:
       void finish_set_future(ApEvent complete);  // must be holding lock
@@ -311,6 +330,8 @@ namespace Legion {
     private:
       // Whether this future has a size set yet
       bool future_size_set;
+      // Whether its size was set when the producer was created
+      bool future_size_set_at_creation;
     private:
       std::atomic<bool> empty;
       std::atomic<bool> sampled;

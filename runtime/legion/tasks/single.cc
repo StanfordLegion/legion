@@ -380,7 +380,18 @@ namespace Legion {
         no_access_regions[idx] = IS_NO_ACCESS(regions[idx]);
         region_preconditions[idx] = ApEvent::NO_AP_EVENT;
       }
-      complete_mapping();
+      // Non-leaf contexts publish their termination after the body returns.
+      // Register it before marking this operation mapped and executed, as
+      // the normal mapping path does, so post_end_task can trigger it.
+      // That path also completes mapping after the children have mapped.
+      if (!variant->is_leaf())
+      {
+        legion_assert(!single_task_termination.exists());
+        single_task_termination = Runtime::create_ap_user_event(nullptr);
+        record_completion_effect(single_task_termination);
+      }
+      else
+        complete_mapping();
       // Now we can launch this task right inline in this thread
       launch_task(true /*inline*/);
     }

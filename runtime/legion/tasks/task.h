@@ -226,6 +226,10 @@ namespace Legion {
           Provenance* provenance);
     public:
       bool select_task_options(bool prioritize);
+      // Whether running this task inline makes the parent wait, in its own
+      // thread, for an earlier operation: through the task's futures,
+      // barriers, grants or predicate.
+      virtual bool has_inline_waits(void) const;
     public:
       virtual void activate(void) override;
       virtual void deactivate(bool free = true) override;

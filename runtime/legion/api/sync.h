@@ -134,6 +134,10 @@ namespace Legion {
    * is to use the blocking operations to wait for a phase to begin
    * and to indicate that the task has arrived at the current phase.
    * These operations may stall and block current task execution.
+   * Inside a task the wait is a blocking call like waiting on a
+   * future: it issues any operations automatic tracing is holding
+   * back, marks an explicit trace as blocking, and must be made by
+   * every shard of a control-replicated task.
    * The preferred method for using phase barriers is to pass them
    * in as wait and arrive barriers for launcher objects which will
    * perform the necessary operations on barriers before an after

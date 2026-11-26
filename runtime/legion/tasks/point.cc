@@ -858,28 +858,29 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
-    bool PointTask::has_remaining_inlining_dependences(
-        std::map<PointTask*, unsigned>& remaining,
-        std::map<RtEvent, std::vector<PointTask*> >& event_deps) const
+    void PointTask::defer_inlining(InliningState* state, RtEvent ready)
     //--------------------------------------------------------------------------
     {
-      if (pointwise_mapping_dependences.empty())
-        return false;
-      unsigned count = 0;
-      for (const RtEvent& event : pointwise_mapping_dependences)
-      {
-        if (event.has_triggered())
-          continue;
-        count++;
-        event_deps[event].emplace_back(const_cast<PointTask*>(this));
-      }
-      if (count > 0)
-      {
-        remaining[const_cast<PointTask*>(this)] = count;
-        return true;
-      }
-      else
-        return false;
+      // Reserve an inline child before scheduling the continuation: otherwise
+      // the parent's wait_for_inlined could return before this point launches.
+      parent_ctx->increment_inlined();
+      state->add_reference();
+      const DeferInlineArgs args(this, state, parent_ctx->did);
+      runtime->issue_runtime_meta_task(args, LG_LATENCY_WORK_PRIORITY, ready);
+    }
+
+    //--------------------------------------------------------------------------
+    void PointTask::DeferInlineArgs::execute(void) const
+    //--------------------------------------------------------------------------
+    {
+      InnerContext* const parent = point->get_context();
+      implicit_operation = point;
+      point->perform_inlining(state->variant, state->parent_regions);
+      // perform_inlining registers the actual inline body before returning.
+      // Release the reservation only after that body has been launched.
+      parent->decrement_inlined();
+      if (state->remove_reference())
+        delete state;
     }
 
     //--------------------------------------------------------------------------

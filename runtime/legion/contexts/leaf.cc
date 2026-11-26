@@ -1461,23 +1461,11 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
-    void LeafContext::record_blocking_call(
-        uint64_t blocking_index, bool invalidate_trace)
-    //--------------------------------------------------------------------------
-    { }
-
-    //--------------------------------------------------------------------------
-    void LeafContext::wait_on_future(FutureImpl* future, RtEvent ready)
+    void LeafContext::record_blocking_call(const BlockingCall& call)
     //--------------------------------------------------------------------------
     {
-      ready.wait();
-    }
-
-    //--------------------------------------------------------------------------
-    void LeafContext::wait_on_future_map(FutureMapImpl* map, RtEvent ready)
-    //--------------------------------------------------------------------------
-    {
-      ready.wait();
+      // A leaf task issues no operations, so there is nothing of its own
+      // that a wait could depend on
     }
 
     //--------------------------------------------------------------------------

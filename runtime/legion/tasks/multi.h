@@ -134,6 +134,8 @@ namespace Legion {
       virtual void perform_inlining(
           VariantImpl* variant,
           const std::deque<InstanceSet>& parent_regions) override = 0;
+      // Also through the point futures and point arguments made from a map
+      virtual bool has_inline_waits(void) const override;
     public:
       virtual SliceTask* clone_as_slice_task(
           IndexSpace is, Processor p, bool recurse, bool stealable) = 0;

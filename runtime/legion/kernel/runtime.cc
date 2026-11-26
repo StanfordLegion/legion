@@ -42,6 +42,7 @@
 #include "legion/operations/timing.h"
 #include "legion/tasks/index.h"
 #include "legion/tasks/individual.h"
+#include "legion/tasks/point.h"
 #include "legion/tasks/slice.h"
 #include "legion/tracing/recognizer.h"
 #include "legion/tracing/shard.h"

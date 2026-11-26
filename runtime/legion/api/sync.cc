@@ -51,10 +51,17 @@ namespace Legion {
   {
     legion_assert(reservation_lock.exists());
     Internal::ApEvent lock_event(reservation_lock.acquire(mode, exclusive));
-    bool poisoned = false;
-    lock_event.wait_faultaware(poisoned);
-    if (poisoned)
-      Internal::implicit_context->raise_poison_exception();
+    // Inside a task the wait is a blocking call: it is reported to tracing
+    // and the control replication checks before the task waits
+    if (Internal::implicit_context != nullptr)
+      Internal::implicit_context->wait_on_blocking_call(
+          Internal::BlockingCall::LOCK_ACQUIRE, lock_event);
+    else
+    {
+      bool poisoned = false;
+      lock_event.wait_faultaware(poisoned);
+      legion_assert(!poisoned);
+    }
   }
 
   //--------------------------------------------------------------------------
@@ -177,10 +184,17 @@ namespace Legion {
   {
     legion_assert(phase_barrier.exists());
     Internal::ApEvent e = Internal::Runtime::get_previous_phase(*this);
-    bool poisoned = false;
-    e.wait_faultaware(poisoned);
-    if (poisoned)
-      Internal::implicit_context->raise_poison_exception();
+    // Inside a task the wait is a blocking call: the tasks arriving on the
+    // barrier may still be held back by automatic tracing
+    if (Internal::implicit_context != nullptr)
+      Internal::implicit_context->wait_on_blocking_call(
+          Internal::BlockingCall::PHASE_BARRIER, e);
+    else
+    {
+      bool poisoned = false;
+      e.wait_faultaware(poisoned);
+      legion_assert(!poisoned);
+    }
   }
 
   //--------------------------------------------------------------------------

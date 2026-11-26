@@ -206,9 +206,7 @@ namespace Legion {
         REPLICATE_EXECUTE_INDEX_SPACE,
         REPLICATE_REDUCE_FUTURE_MAP,
         REPLICATE_CONSTRUCT_FUTURE_MAP,
-        REPLICATE_FUTURE_WAIT,
-        REPLICATE_FUTURE_MAP_GET_ALL_FUTURES,
-        REPLICATE_FUTURE_MAP_WAIT_ALL_FUTURES,
+        REPLICATE_BLOCKING_CALL,
         REPLICATE_MAP_REGION,
         REPLICATE_REMAP_REGION,
         REPLICATE_FILL_FIELDS,
@@ -227,6 +225,7 @@ namespace Legion {
         REPLICATE_EXECUTION_FENCE,
         REPLICATE_BEGIN_TRACE,
         REPLICATE_END_TRACE,
+        REPLICATE_COMPLETE_FRAME,
         REPLICATE_CREATE_PHASE_BARRIER,
         REPLICATE_DESTROY_PHASE_BARRIER,
         REPLICATE_ADVANCE_PHASE_BARRIER,
@@ -242,6 +241,9 @@ namespace Legion {
         REPLICATE_ATTACH_LOGICAL_PARTITION_INFO,
         REPLICATE_PUSH_EXCEPTION_HANDLER,
         REPLICATE_POP_EXCEPTION_HANDLER,
+        REPLICATE_CREATE_PREDICATE,
+        REPLICATE_PREDICATE_NOT,
+        REPLICATE_COMBINE_PREDICATES,
       };
     public:
       class AttachDetachShardingFunctor : public ShardingFunctor {
@@ -749,9 +751,35 @@ namespace Legion {
           Provenance* provenance) override;
       virtual void end_trace(
           TraceID tid, bool deprecated, Provenance* provenance) override;
-      virtual void wait_on_future(FutureImpl* future, RtEvent ready) override;
-      virtual void wait_on_future_map(
-          FutureMapImpl* map, RtEvent ready) override;
+      virtual void complete_frame(Provenance* provenance) override;
+      // Result waits are collective: every shard's copy of the producer
+      // must commit before any shard goes on
+      virtual void wait_on_blocking_call(
+          const BlockingCall& call, RtEvent ready) override;
+      using InnerContext::wait_on_blocking_call;
+      virtual Predicate create_predicate(
+          const Future& f, Provenance* provenance) override;
+      virtual Predicate predicate_not(
+          const Predicate& p, Provenance* provenance) override;
+      virtual Predicate create_predicate(
+          const PredicateLauncher& launcher, Provenance* provenance) override;
+    protected:
+      virtual void begin_trace_internal(
+          TraceID tid, bool logical_only, bool static_trace,
+          const std::set<RegionTreeID>* managed, bool deprecated,
+          Provenance* provenance) override;
+      virtual void end_task_internal(
+          const void* res, size_t res_size, bool owned, PhysicalInstance inst,
+          FutureFunctor* callback_functor,
+          const Realm::ExternalInstanceResource* resource,
+          void (*freefunc)(const Realm::ExternalInstanceResource&),
+          const void* metadataptr, size_t metadatasize,
+          ApEvent effects) override;
+      // Every shard must make the same blocking calls: check them here,
+      // where every one is reported, before the tracing bookkeeping and
+      // before any wait, so a violation is an error and not a hang
+      virtual void record_blocking_call(const BlockingCall& call) override;
+    public:
       virtual void end_task(
           const void* res, size_t res_size, bool owned, PhysicalInstance inst,
           FutureFunctor* callback_future,
@@ -1079,6 +1107,8 @@ namespace Legion {
           const char* description) const;
       static void hash_future_map(
           HashVerifier& hasher, const FutureMap& map, const char* description);
+      static void hash_blocking_call(
+          HashVerifier& hasher, const BlockingCall& call);
       static void hash_index_space_requirements(
           HashVerifier& hasher,
           const std::vector<IndexSpaceRequirement>& index_requirements);
@@ -1176,6 +1206,10 @@ namespace Legion {
       RtReplBar semantic_attach_barrier;
       RtReplBar future_wait_barrier;
       RtReplBar inorder_barrier;
+      // Where the last verified call yielded, empty if it was not a yield:
+      // the yields of one polling loop share a backtrace and are one program
+      // point, so only the first of them is verified
+      Realm::Backtrace last_yield_backtrace;
       RtReplBar output_regions_barrier;
 #ifdef LEGION_DEBUG_COLLECTIVES
     protected:
