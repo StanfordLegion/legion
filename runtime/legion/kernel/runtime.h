@@ -1082,7 +1082,8 @@ namespace Legion {
       void issue_runtime_shutdown_attempt(void);
       void initiate_runtime_shutdown(
           AddressSpaceID source, ShutdownManager::ShutdownPhase phase,
-          ShutdownManager* owner = nullptr, uint64_t expected = 0);
+          ShutdownManager* owner = nullptr, uint64_t expected = 0,
+          RtEvent prior = RtEvent::NO_RT_EVENT);
       void confirm_runtime_shutdown(ShutdownManager* shutdown_manager);
       void prepare_runtime_shutdown(void);
     public:

@@ -6641,7 +6641,7 @@ namespace Legion {
     //--------------------------------------------------------------------------
     void Runtime::initiate_runtime_shutdown(
         AddressSpaceID source, ShutdownManager::ShutdownPhase phase,
-        ShutdownManager* owner, uint64_t expected)
+        ShutdownManager* owner, uint64_t expected, RtEvent prior)
     //--------------------------------------------------------------------------
     {
       log_shutdown.info(
@@ -6674,7 +6674,7 @@ namespace Legion {
         prepare_runtime_shutdown();
       }
       ShutdownManager* shutdown_manager = new ShutdownManager(
-          phase, source, LEGION_SHUTDOWN_RADIX, owner, expected);
+          phase, source, LEGION_SHUTDOWN_RADIX, owner, expected, prior);
       if (shutdown_manager->attempt_shutdown())
         delete shutdown_manager;
     }
