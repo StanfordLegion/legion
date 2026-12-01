@@ -713,30 +713,39 @@ namespace Legion {
     void AllGatherCollective<INORDER>::perform_collective_async(RtEvent pre)
     //--------------------------------------------------------------------------
     {
+      // Only collectives over at least two shards are ever deferred
+      legion_assert(!pre.exists() || (total_shards > 1));
       if (pre.exists() && defer_collective_async(pre))
         return;
-      // Register this with the context
-      context->register_collective(this);
       if (total_shards <= 1)
       {
-        post_complete_exchange().wait();
+        // Register this with the context
+        context->register_collective(this);
+        // Mark done first since post_complete_exchange can lead to the
+        // owner deleting this collective
         done_triggered = true;
+        post_complete_exchange().wait();
         return;
       }
-      // See if we are a participating shard or not
+      // Messages can complete a shard waiting for a remainder notification as
+      // soon as it is registered, and its owner may then delete it, so it must
+      // not touch this object after registering
+      if (participating &&
+          (int(total_shards) > shard_collective_participating_shards) &&
+          (local_index <
+           int(total_shards - shard_collective_participating_shards)))
+      {
+        context->register_collective(this);
+        return;
+      }
+      // Register this with the context
+      context->register_collective(this);
       if (participating)
       {
-        // We are a participating shard
-        // See if we are waiting for an initial notification
-        // if not we can just send our message now
-        if ((int(total_shards) == shard_collective_participating_shards) ||
-            (local_index >=
-             (int(total_shards) - shard_collective_participating_shards)))
-        {
-          const bool all_stages_done = initiate_collective();
-          if (all_stages_done)
-            complete_exchange();
-        }
+        // We are a participating shard that can send its message now
+        const bool all_stages_done = initiate_collective();
+        if (all_stages_done)
+          complete_exchange();
       }
       else
       {
