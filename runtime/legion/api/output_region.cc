@@ -588,6 +588,9 @@ namespace Legion {
             }
             const RtEvent ready(Realm::RegionInstance::create_instance(
                 instance, manager->memory_manager->memory, *layout, requests));
+            // This did not go through the memory manager so account for
+            // it here, its space is given back when the instance is deleted
+            manager->memory_manager->reserve_instance_capacity(footprint);
             if (ready.exists() && (implicit_profiler != nullptr))
               implicit_profiler->record_instance_ready(
                   ready, manager->get_unique_event());
@@ -667,13 +670,16 @@ namespace Legion {
                   requests, context->owner_task->get_unique_id(), unique_event);
             }
             PhysicalInstance instance;
+            const size_t footprint = layout->bytes_used;
             const RtEvent ready(Realm::RegionInstance::create_instance(
                 instance, manager->memory_manager->memory, *layout, requests));
+            // This did not go through the memory manager so account for
+            // it here, its space is given back when the instance is deleted
+            manager->memory_manager->reserve_instance_capacity(footprint);
             if (ready.exists() && (implicit_profiler != nullptr))
               implicit_profiler->record_instance_ready(
                   ready, manager->get_unique_event());
-            if (manager->update_physical_instance(
-                    instance, ready, 0 /*footprint*/))
+            if (manager->update_physical_instance(instance, ready, footprint))
               delete manager;
             delete layout;
           }

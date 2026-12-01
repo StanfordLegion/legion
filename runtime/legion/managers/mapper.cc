@@ -798,49 +798,59 @@ namespace Legion {
     void MapperManager::notify_instance_deletion(PhysicalManager* manager)
     //--------------------------------------------------------------------------
     {
-      MappingCallInfo* previous_mapper_call = implicit_mapper_call;
-      // This is subtle: in order to avoid deadlock between mapper calls either
-      // to the same mapper or between mappers, all we need to check is that
-      // the mapper call is still in a reentrant mode, if it is then we can do
-      // the next mapper call directly, otherwise we need to defer it
-      if ((previous_mapper_call != nullptr) && !previous_mapper_call->reentrant)
+      // The mapper has to stay around until it has been told, so count
+      // this notification in the shutdown semaphore now and not when the
+      // meta-task below gets to run: the instances that are deleted when
+      // the runtime shuts down come through here right before
+      // prepare_for_shutdown is called. If the semaphore is negative then
+      // the mapper has already been deleted and nobody is left to tell.
+      int previous = shutdown_semaphore.load();
+      if (previous < 0)
+        return;
+      // Keep tryting to increment but if it ever is negative then that
+      // is game over as the mapper has been deleted
+      while (!shutdown_semaphore.compare_exchange_weak(previous, previous + 1))
       {
-        DeferInstanceCollectionArgs args(this, manager);
-        manager->add_base_resource_ref(MAPPER_REF);
-        runtime->issue_runtime_meta_task(args, LG_LATENCY_DEFERRED_PRIORITY);
-      }
-      else
-      {
-        // Check to make sure the mapper hasn't been deleted as
-        // part of the shutdown process which is indicated by a negative
-        // semaphore value
-        int previous = shutdown_semaphore.load();
         if (previous < 0)
           return;
-        // Keep tryting to increment but if it ever is negative then that
-        // is game over as the mapper has been deleted
-        while (
-            !shutdown_semaphore.compare_exchange_weak(previous, previous + 1))
-        {
-          if (previous < 0)
-            return;
-        }
-        // Successfully incremented the shutdown semaphore
-        implicit_mapper_call = nullptr;
-        {
-          const MappingInstance instance(manager);
-          MappingCallInfo ctx(this, HANDLE_INSTANCE_COLLECTION_CALL, nullptr);
-          mapper->handle_instance_collection(&ctx, instance);
-        }
-        // Now decrement the shutdown semaphore
-        previous = shutdown_semaphore.fetch_sub(1);
-        legion_assert(previous >= 0);
-        // Once the shutdown semaphore becomes negative we delete the mapper
-        if (previous == 0)
-          delete mapper;
-        legion_assert((previous_mapper_call == nullptr) || (previous > 0));
-        implicit_mapper_call = previous_mapper_call;
       }
+      // Whoever just deleted the instance can be in the middle of anything:
+      // inside of a mapper call, holding locks, or with other things
+      // waiting for it to finish. Doing the mapper call from here can
+      // have to wait for a mapper call that is itself waiting for one
+      // of those, so we always do it from a separate meta-task instead.
+      DeferInstanceCollectionArgs args(this, manager);
+      // This needs to be a full garbage collection reference because
+      // we are going to make a MappingInstance for the manager when
+      // we do the mapper call later and by then whoever is holding
+      // a reference to the manager now might have removed it
+      manager->add_base_gc_ref(MAPPER_REF);
+      // The same goes for the reference that the caller has on us
+      add_reference();
+      runtime->issue_runtime_meta_task(args, LG_LATENCY_DEFERRED_PRIORITY);
+    }
+
+    //--------------------------------------------------------------------------
+    void MapperManager::invoke_handle_instance_collection(
+        PhysicalManager* manager)
+    //--------------------------------------------------------------------------
+    {
+      legion_assert(implicit_mapper_call == nullptr);
+      // This notification was counted in the shutdown semaphore when it
+      // was issued (see notify_instance_deletion) so the mapper cannot
+      // have been deleted as part of the shutdown process
+      legion_assert(shutdown_semaphore.load() >= 0);
+      {
+        const MappingInstance instance(manager);
+        MappingCallInfo ctx(this, HANDLE_INSTANCE_COLLECTION_CALL, nullptr);
+        mapper->handle_instance_collection(&ctx, instance);
+      }
+      // Now decrement the shutdown semaphore
+      const int previous = shutdown_semaphore.fetch_sub(1);
+      legion_assert(previous >= 0);
+      // Once the shutdown semaphore becomes negative we delete the mapper
+      if (previous == 0)
+        delete mapper;
     }
 
     //--------------------------------------------------------------------------
@@ -886,9 +896,11 @@ namespace Legion {
     void MapperManager::DeferInstanceCollectionArgs::execute(void) const
     //--------------------------------------------------------------------------
     {
-      manager->notify_instance_deletion(instance);
-      if (instance->remove_base_resource_ref(MAPPER_REF))
+      manager->invoke_handle_instance_collection(instance);
+      if (instance->remove_base_gc_ref(MAPPER_REF))
         delete instance;
+      if (manager->remove_reference())
+        delete manager;
     }
 
     //--------------------------------------------------------------------------
@@ -1595,6 +1607,8 @@ namespace Legion {
             {
               // Pull off the first exlusive waiter
               to_trigger.emplace_back(exclusive_waiters.front()->resume);
+              // It holds the lock from now on
+              current_holders.insert(exclusive_waiters.front());
               exclusive_waiters.pop_front();
               lock_state = EXCLUSIVE_STATE;
             }
@@ -1608,9 +1622,21 @@ namespace Legion {
             {
               to_trigger.resize(read_only_waiters.size());
               for (unsigned idx = 0; idx < read_only_waiters.size(); idx++)
+              {
                 to_trigger[idx] = read_only_waiters[idx]->resume;
+                // They all hold the lock from now on
+                current_holders.insert(read_only_waiters[idx]);
+              }
               read_only_waiters.clear();
               lock_state = READ_ONLY_STATE;
+            }
+            else if (!exclusive_waiters.empty())
+            {
+              // No readers are waiting so the next exclusive waiter gets
+              // the lock and we stay in the exclusive state
+              to_trigger.emplace_back(exclusive_waiters.front()->resume);
+              current_holders.insert(exclusive_waiters.front());
+              exclusive_waiters.pop_front();
             }
             else
               lock_state = UNLOCKED_STATE;

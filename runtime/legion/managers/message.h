@@ -326,7 +326,6 @@ namespace Legion {
   __op__(SEND_REMOTE_TRACE_UPDATE, RemoteTraceUpdate, "Remote Trace Recording Update Message", false, false, false) \
   __op__(SEND_REMOTE_TRACE_RESPONSE, RemoteTraceResponse, "Remote Trace Recording Response", true, false, false) \
   __op__(SEND_FREE_EXTERNAL_ALLOCATION, FreeExternalAllocation, "Free External Allocation Message", false, true, true) \
-  __op__(SEND_NOTIFY_COLLECTED_INSTANCES, NotifyCollectedInstances, "Notify Collected Instances Message", false, true, true) \
   __op__(SEND_CREATE_MEMORY_POOL_REQUEST, CreatePoolRequest, "Create Memory Pool Request", false, false, false) \
   __op__(SEND_CREATE_MEMORY_POOL_RESPONSE, CreatePoolResponse, "Create Memory Pool Response", true, false, false) \
   __op__(SEND_RELEASE_MEMORY_POOL_REQUEST, ReleasePoolRequest, "Release Memory Pool Request", false, true, true) \

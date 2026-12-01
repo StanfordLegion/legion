@@ -56,7 +56,8 @@ namespace Legion {
             IndexSpaceExpression* lx, FieldSpace fs, RegionTreeID tid,
             LayoutConstraintID l, ApEvent use, LgEvent unique,
             InstanceKind kind, ReductionOpID redop, const void* piece_list,
-            size_t piece_list_size, GarbageCollectionState state);
+            size_t piece_list_size, GarbageCollectionState state,
+            GCPriority priority, bool tree_released);
         void execute(void) const;
       public:
         DistributedID did;
@@ -74,6 +75,8 @@ namespace Legion {
         const void* piece_list;
         size_t piece_list_size;
         GarbageCollectionState state;
+        GCPriority priority;
+        bool tree_released;
       };
     public:
       struct DeferDeletePhysicalManager
@@ -121,7 +124,8 @@ namespace Legion {
           InstanceKind kind, const ReductionOp* op = nullptr,
           CollectiveMapping* collective_mapping = nullptr,
           ApEvent producer_event = ApEvent::NO_AP_EVENT,
-          GarbageCollectionState init = COLLECTABLE_GC_STATE);
+          GarbageCollectionState init = COLLECTABLE_GC_STATE,
+          GCPriority priority = 0);
       PhysicalManager(const PhysicalManager& rhs) = delete;
       virtual ~PhysicalManager(void);
     public:
@@ -187,9 +191,30 @@ namespace Legion {
           RtEvent& collected, PhysicalInstance* hole = nullptr,
           AutoLock* i_lock = nullptr);
       void notify_remote_deletion(void);
+      // Record the priority that an instance is being created with on
+      // the owner node, the first mapper to set a priority replaces it
+      void initialize_garbage_collection_priority(GCPriority priority);
+      // On the owner node: if the instance has LEGION_GC_NEVER_PRIORITY
+      // then go back to the default priority and forget what the mappers
+      // asked for. This is for shutdown.
+      void reset_never_priority(void);
+      // On the owner node: the region tree of the instance has been
+      // deleted, so nothing can use the instance for anything new. From
+      // now on it has eager priority no matter what the mappers asked
+      // for, and no mapper can change its priority anymore.
+      void release_region_tree(void);
+      // The priority that currently decides about this instance
+      GCPriority get_garbage_collection_priority(void) const;
+      // On the owner node: if the instance was created with eager priority
+      // and that is still waiting to take effect then it does now
+      void activate_eager_priority(void);
       RtEvent set_garbage_collection_priority(
           MapperID mapper_id, Processor p, GCPriority priority);
-      RtEvent broadcast_garbage_collection_priority_update(GCPriority priority);
+      // Tell the other nodes that know about this instance about a change
+      // of its priority to or from eager priority, or (tree_released) that
+      // its region tree has been deleted, see release_region_tree
+      RtEvent broadcast_garbage_collection_priority_update(
+          GCPriority priority, bool tree_released = false);
       RtEvent perform_deletion(
           AddressSpaceID source, PhysicalInstance* hole = nullptr,
           AutoLock* i_lock = nullptr);
@@ -267,7 +292,8 @@ namespace Legion {
           const void* piece_list, size_t piece_list_size,
           FieldSpaceNode* space_node, RegionTreeID tree_id,
           LayoutConstraints* constraints, ApEvent use_event, LgEvent unique,
-          InstanceKind kind, ReductionOpID redop, GarbageCollectionState state);
+          InstanceKind kind, ReductionOpID redop, GarbageCollectionState state,
+          GCPriority priority, bool tree_released);
     public:
       ApEvent fetch_metadata(ApEvent use_event) const;
       static void process_top_view_request(
@@ -323,6 +349,15 @@ namespace Legion {
       GCPriority min_gc_priority;
       RtEvent priority_update_done;
       std::map<std::pair<MapperID, Processor>, GCPriority> mapper_gc_priorities;
+      // Whether this instance was created with LEGION_GC_EAGER_PRIORITY and
+      // that is still waiting to take effect until the instance is used
+      // for the first time, only on the owner node and protected by the
+      // instance lock
+      bool eager_after_first_use;
+      // Whether the region tree of this instance has been deleted, see
+      // release_region_tree. Protected by the instance lock, and known
+      // on every node that has this manager.
+      bool region_tree_released;
     protected:
       // Events for application users of this instance that must trigger
       // before we could possibly do a deferred deletion

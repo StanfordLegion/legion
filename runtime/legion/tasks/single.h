@@ -130,7 +130,8 @@ namespace Legion {
       bool invoke_mapper(MustEpochOp* must_epoch_owner);
       bool map_all_regions(
           MustEpochOp* must_epoch_owner, const DeferMappingArgs* defer_args);
-      void perform_post_mapping(const TraceInfo& trace_info);
+      void perform_post_mapping(
+          const TraceInfo& trace_info, RtEvent registered);
       void check_future_return_bounds(FutureInstance* instance) const;
       void create_leaf_memory_pools(
           VariantImpl* impl,

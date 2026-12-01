@@ -385,7 +385,8 @@ namespace Legion {
         err.raise();
       }
       legion_assert(finder != allocated.end());
-      if (released)
+      // A zero-sized instance has no range and no backing instance
+      if (released && (finder->second != SENTINEL))
       {
         // If we're released then we can free the backing instance
         // immediately as we know that it is only for this instance
@@ -395,6 +396,8 @@ namespace Legion {
         std::map<PhysicalInstance, BackingInstance>::iterator backing_finder =
             backing_instances.find(range.instance);
         legion_assert(backing_finder != backing_instances.end());
+        // Nobody else is going to give its space back
+        manager->update_remaining_capacity(backing_finder->second.size);
         backing_finder->first.destroy(Runtime::merge_events(
             backing_finder->second.use_event, precondition));
         backing_instances.erase(backing_finder);
@@ -796,6 +799,24 @@ namespace Legion {
       std::vector<ProfilingResponseBase> bases;
       bases.reserve(num_results + 2);
 #endif
+      // Whatever the backing instance has that the pool does not keep
+      // (the ranges before and after this one that share it) and that
+      // the new instances do not use is freed by redistricting it below:
+      // the padding between the new instances, and what is around them
+      // if we did not trim the range above because the pool has been
+      // released. Nobody else is going to give that space back, and we do
+      // it before it is actually freed.
+      size_t kept = 0;
+      if (prev_index != index)
+        kept += range->first - ranges[prev_index].first;
+      if (next_index != index)
+        kept += ranges[next_index].last - range->last;
+      size_t used = 0;
+      for (unsigned idx = 0; idx < num_results; idx++)
+        used += layouts[idx]->bytes_used;
+      legion_assert((kept + used) <= finder->second.size);
+      if ((kept + used) < finder->second.size)
+        manager->update_remaining_capacity(finder->second.size - (kept + used));
       if ((prev_index != index) || (index != next_index))
       {
         // Shouldn't be here if we're released because each allocated range
@@ -1732,11 +1753,13 @@ namespace Legion {
           {
             if (it->first->is_external_instance())
               continue;
-            if ((it->second == LEGION_GC_NEVER_PRIORITY) &&
-                it->first->is_owner())
+            // A never-collect priority does not keep the instance from
+            // here on, see PhysicalManager::reset_never_priority
+            it->first->reset_never_priority();
+            if (it->second == LEGION_GC_NEVER_PRIORITY)
             {
-              it->first->remove_base_valid_ref(NEVER_GC_REF);
               it->second = 0;
+              collectable_instances[0].insert(it->first);
             }
             bool already_collected = false;
             if (it->first->can_collect(already_collected))
@@ -2341,6 +2364,12 @@ namespace Legion {
       }
       else
       {
+        // Create the builder and initialize it before collecting the
+        // previous instance so that we do not delete it for nothing
+        // if we already know that we cannot make the new one
+        InstanceBuilder builder(regions, constraints, this, creator_id);
+        if (!builder.initialize())
+          return false;
         // Try to do the collection
         // We don't need to get the allocation privileges here because
         // we're redistricting an existing instance
@@ -2348,11 +2377,6 @@ namespace Legion {
         PhysicalInstance hole = PhysicalInstance::NO_INST;
         if (old_manager->collect(collected, &hole) && hole.exists())
         {
-          // Create the builder and initialize it before getting
-          // the allocation privilege to avoid deadlock scenario
-          InstanceBuilder builder(regions, constraints, this, creator_id);
-          if (!builder.initialize())
-            return false;
           size_t footprint = 0;
           PhysicalManager* new_manager = builder.create_physical_instance(
               nullptr /*unsat kind*/, nullptr /*unset index*/, &footprint,
@@ -2360,32 +2384,21 @@ namespace Legion {
           if (new_manager != nullptr)
           {
             legion_assert(footprint <= new_manager->instance_footprint);
-            new_manager->log_instance_creation(creator_id, processor, regions);
-            instance = MappingInstance(new_manager);
-            record_created_instance(new_manager, acquire, priority);
-            // Update the footprint if necessary
-            if (footprint < old_manager->instance_footprint)
-            {
-              const size_t diff = old_manager->instance_footprint - footprint;
-#ifdef LEGION_DEBUG
-              const size_t previous =
-#endif
-                  remaining_capacity.fetch_add(diff);
-              legion_assert((previous + diff) <= capacity);
-            }
-            return true;
-          }
-          else
-          {
-            // The previous instance was deleted but we didn't reallocate
-            // so we freed up all the space for it
+            // All the space of the previous instance became available
+            // when it was deleted so account for what the new one uses,
+            // before anybody else can find the new one and delete it
 #ifdef LEGION_DEBUG
             const size_t previous =
 #endif
-                remaining_capacity.fetch_add(old_manager->instance_footprint);
-            legion_assert(
-                (previous + old_manager->instance_footprint) <= capacity);
+                remaining_capacity.fetch_sub(footprint);
+            legion_assert(footprint <= previous);
+            new_manager->log_instance_creation(creator_id, processor, regions);
+            instance = MappingInstance(new_manager);
+            record_created_instance(new_manager, acquire, priority);
+            return true;
           }
+          // Otherwise the previous instance was deleted but we didn't
+          // reallocate so all the space for it has been freed up
         }
         return false;
       }
@@ -2441,6 +2454,12 @@ namespace Legion {
       }
       else
       {
+        // Create the builder and initialize it before collecting the
+        // previous instance so that we do not delete it for nothing
+        // if we already know that we cannot make the new one
+        InstanceBuilder builder(regions, *constraints, this, creator_id);
+        if (!builder.initialize())
+          return false;
         // Try to do the collection
         // We don't need to get the allocation privileges here because
         // we're redistricting an existing instance
@@ -2449,11 +2468,6 @@ namespace Legion {
         PhysicalManager* old_manager = instance.impl->as_physical_manager();
         if (old_manager->collect(collected, &hole) && hole.exists())
         {
-          // Create the builder and initialize it before getting
-          // the allocation privilege to avoid deadlock scenario
-          InstanceBuilder builder(regions, *constraints, this, creator_id);
-          if (!builder.initialize())
-            return false;
           size_t footprint = 0;
           PhysicalManager* new_manager = builder.create_physical_instance(
               nullptr /*unsat kind*/, nullptr /*unset index*/, &footprint,
@@ -2461,32 +2475,21 @@ namespace Legion {
           if (new_manager != nullptr)
           {
             legion_assert(footprint <= old_manager->instance_footprint);
-            new_manager->log_instance_creation(creator_id, processor, regions);
-            instance = MappingInstance(new_manager);
-            record_created_instance(new_manager, acquire, priority);
-            // Update the footprint if necessary
-            if (footprint < old_manager->instance_footprint)
-            {
-              const size_t diff = old_manager->instance_footprint - footprint;
-#ifdef LEGION_DEBUG
-              const size_t previous =
-#endif
-                  remaining_capacity.fetch_add(diff);
-              legion_assert((previous + diff) <= capacity);
-            }
-            return true;
-          }
-          else
-          {
-            // The previous instance was deleted but we didn't reallocate
-            // so we freed up all the space for it
+            // All the space of the previous instance became available
+            // when it was deleted so account for what the new one uses,
+            // before anybody else can find the new one and delete it
 #ifdef LEGION_DEBUG
             const size_t previous =
 #endif
-                remaining_capacity.fetch_add(old_manager->instance_footprint);
-            legion_assert(
-                (previous + old_manager->instance_footprint) <= capacity);
+                remaining_capacity.fetch_sub(footprint);
+            legion_assert(footprint <= previous);
+            new_manager->log_instance_creation(creator_id, processor, regions);
+            instance = MappingInstance(new_manager);
+            record_created_instance(new_manager, acquire, priority);
+            return true;
           }
+          // Otherwise the previous instance was deleted but we didn't
+          // reallocate so all the space for it has been freed up
         }
         return false;
       }
@@ -2686,66 +2689,124 @@ namespace Legion {
       // If we're not the owner, then there is nothing to do
       if (!is_owner)
         return;
-      // Try to delete all the instances in the region tree
-      // If any of them cannot be deleted yet, they'll have to
-      // wait until we do a garbage collection
-      // This is a collection so we need to order it with respect to
-      // to other collections
-      AutoLock c_lock(collection_lock);
-      std::vector<PhysicalManager*> to_delete;
+      // Nothing can use the instances of this region tree for anything
+      // new from here on, so each of them gets eager priority for good
+      // (see PhysicalManager::release_region_tree) and we try to delete
+      // it. The ones that are still in use are deleted as soon as their
+      // last user lets go, see PhysicalManager::notify_invalid.
+      std::vector<PhysicalManager*> to_delete, remaining;
       {
-        const TreeFieldKey lower_bound(tree_id, 0);
-        const TreeFieldKey upper_bound(
-            tree_id, std::numeric_limits<uint64_t>::max());
-        AutoLock m_lock(manager_lock);
-        for (TreeFieldInstances::iterator finder =
-                 current_instances.lower_bound(lower_bound);
-             finder != current_instances.upper_bound(upper_bound); finder++)
+        // This is a collection so we need to order it with respect to
+        // to other collections
+        AutoLock c_lock(collection_lock);
         {
-          for (TreeInstances::iterator it = finder->second.begin();
-               it != finder->second.end(); it++)
+          const TreeFieldKey lower_bound(tree_id, 0);
+          const TreeFieldKey upper_bound(
+              tree_id, std::numeric_limits<uint64_t>::max());
+          AutoLock m_lock(manager_lock);
+          for (TreeFieldInstances::iterator finder =
+                   current_instances.lower_bound(lower_bound);
+               finder != current_instances.upper_bound(upper_bound); finder++)
           {
-            if (it->first->is_external_instance())
-              continue;
-            if ((it->second == LEGION_GC_NEVER_PRIORITY) &&
-                it->first->is_owner())
+            for (TreeInstances::iterator it = finder->second.begin();
+                 it != finder->second.end(); it++)
             {
-              it->first->remove_base_valid_ref(NEVER_GC_REF);
-              it->second = 0;
-            }
-            bool already_collected = false;
-            if (it->first->can_collect(already_collected))
-            {
-              it->first->add_base_gc_ref(MEMORY_MANAGER_REF);
-              to_delete.emplace_back(it->first);
-#ifdef LEGION_DEBUG
-              const size_t previous =
-#endif
-                  remaining_capacity.fetch_add(it->first->instance_footprint);
-              legion_assert(
-                  (previous + it->first->instance_footprint) <= capacity);
-            }
-            else if (already_collected)
+              if (it->first->is_external_instance())
+                continue;
+              it->first->release_region_tree();
               remove_collectable(it->second, it->first);
+              it->second = LEGION_GC_EAGER_PRIORITY;
+              bool already_collected = false;
+              const bool collectable =
+                  it->first->can_collect(already_collected);
+              // Whoever collected it also takes it out of here
+              if (already_collected)
+                continue;
+              collectable_instances[LEGION_GC_EAGER_PRIORITY].insert(it->first);
+              it->first->add_base_gc_ref(MEMORY_MANAGER_REF);
+              if (collectable)
+                to_delete.emplace_back(it->first);
+              else
+                remaining.emplace_back(it->first);
+            }
           }
         }
+        for (PhysicalManager* const & manager : to_delete)
+        {
+          RtEvent deletion_done;
+          if (!manager->collect(deletion_done))
+            remaining.emplace_back(manager);
+          else if (manager->remove_base_gc_ref(MEMORY_MANAGER_REF))
+            delete manager;
+        }
       }
-      if (!to_delete.empty())
-        check_instance_deletions(to_delete);
+      if (remaining.empty())
+        return;
+      // These are still in use, here or on another node. The other nodes
+      // that know about them need to find out as well: that is how they
+      // know to ask us for the collection when their last user lets go,
+      // and to refuse what their mappers ask for from now on.
+      std::vector<RtEvent> told_events;
+      std::vector<PhysicalManager*> to_retry;
+      for (PhysicalManager* const & manager : remaining)
+      {
+        const RtEvent told =
+            manager->broadcast_garbage_collection_priority_update(
+                LEGION_GC_EAGER_PRIORITY, true /*tree released*/);
+        if (told.exists())
+        {
+          told_events.emplace_back(told);
+          to_retry.emplace_back(manager);
+        }
+      }
+      if (!told_events.empty())
+      {
+        const RtEvent wait_on = Runtime::merge_events(told_events);
+        if (wait_on.exists() && !wait_on.has_triggered())
+          wait_on.wait();
+        // The last user on one of those nodes can have let go before its
+        // node found out, in which case nobody has asked for the
+        // collection. Now that they all know, any user that is still
+        // there is going to ask, so one more attempt covers the rest.
+        AutoLock c_lock(collection_lock);
+        for (PhysicalManager* const & manager : to_retry)
+        {
+          RtEvent deletion_done;
+          manager->collect(deletion_done);
+        }
+      }
+      for (PhysicalManager* const & manager : remaining)
+        if (manager->remove_base_gc_ref(MEMORY_MANAGER_REF))
+          delete manager;
     }
 
     //--------------------------------------------------------------------------
-    void MemoryManager::set_garbage_collection_priority(
-        PhysicalManager* manager, GCPriority priority)
+    void MemoryManager::update_garbage_collection_priority(
+        PhysicalManager* manager)
     //--------------------------------------------------------------------------
     {
       legion_assert(is_owner);
       const TreeFieldKey key(manager);
       AutoLock m_lock(manager_lock);
+      // The instance can have been collected by someone else since the
+      // manager decided on this priority, in which case it might not
+      // be here anymore and there is nothing left to update
       TreeFieldInstances::iterator tree_finder = current_instances.find(key);
-      legion_assert(tree_finder != current_instances.end());
+      if (tree_finder == current_instances.end())
+      {
+        legion_assert(manager->is_collected());
+        return;
+      }
       TreeInstances::iterator finder = tree_finder->second.find(manager);
-      legion_assert(finder != tree_finder->second.end());
+      if (finder == tree_finder->second.end())
+      {
+        legion_assert(manager->is_collected());
+        return;
+      }
+      // Record the priority that the manager has now, which is not
+      // necessarily the one that it had when it asked for this update
+      // (see PhysicalManager::reset_never_priority and release_region_tree)
+      const GCPriority priority = manager->get_garbage_collection_priority();
       remove_collectable(finder->second, manager);
       finder->second = priority;
       if (priority != LEGION_GC_NEVER_PRIORITY)
@@ -4182,13 +4243,13 @@ namespace Legion {
     //--------------------------------------------------------------------------
     MemoryManager::GarbageCollector::GarbageCollector(
         LocalLock& c_lock, LocalLock& m_lock, AddressSpaceID local, Memory mem,
-        size_t needed, size_t cap, std::atomic<size_t>& remaining,
+        size_t needed,
         std::map<
             GCPriority, std::set<PhysicalManager*>, std::greater<GCPriority>>&
             collectables)
       : collection_lock(c_lock), manager_lock(m_lock),
         collectable_instances(collectables), memory(mem), local_space(local),
-        needed_size(needed), capacity(cap), remaining_capacity(remaining)
+        needed_size(needed)
     //--------------------------------------------------------------------------
     {
       AutoLock man_lock(manager_lock);
@@ -4286,17 +4347,6 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
-    void MemoryManager::GarbageCollector::update_capacity(size_t size)
-    //--------------------------------------------------------------------------
-    {
-#ifdef LEGION_DEBUG
-      const size_t previous =
-#endif
-          remaining_capacity.fetch_add(size);
-      legion_assert((previous + size) <= capacity);
-    }
-
-    //--------------------------------------------------------------------------
     RtEvent MemoryManager::GarbageCollector::perform_collection(
         PhysicalInstance& hole_instance, LgEvent& hole_unique_event)
     //--------------------------------------------------------------------------
@@ -4321,7 +4371,6 @@ namespace Legion {
           {
             if (hole_instance.exists())
               hole_unique_event = manager->get_unique_event();
-            update_capacity(manager->instance_footprint);
             if (manager->remove_base_gc_ref(MEMORY_MANAGER_REF))
               delete manager;
             return collected;
@@ -4344,7 +4393,6 @@ namespace Legion {
             {
               if (hole_instance.exists())
                 hole_unique_event = manager->get_unique_event();
-              update_capacity(manager->instance_footprint);
               if (manager->remove_base_gc_ref(MEMORY_MANAGER_REF))
                 delete manager;
               return collected;
@@ -4403,7 +4451,6 @@ namespace Legion {
               RtEvent collected;
               if (manager->collect(collected))
               {
-                update_capacity(manager->instance_footprint);
                 if (collected.exists())
                   collected_events.emplace_back(collected);
               }
@@ -4431,7 +4478,6 @@ namespace Legion {
             RtEvent collected;
             if (manager->collect(collected))
             {
-              update_capacity(manager->instance_footprint);
               if (collected.exists())
                 collected_events.emplace_back(collected);
             }
@@ -4467,13 +4513,17 @@ namespace Legion {
     //--------------------------------------------------------------------------
     {
       legion_assert(is_owner);
+      // We need to know why the builder fails even if our caller does not
+      LayoutConstraintKind failed_kind = LEGION_MEMORY_CONSTRAINT;
+      if (unsat_kind == nullptr)
+        unsat_kind = &failed_kind;
       // First, just try to make the instance as is, if it works we are done
       size_t needed_size;
       PhysicalManager* result = builder.create_physical_instance(
           unsat_kind, unsat_index, &needed_size);
       if (footprint != nullptr)
         *footprint = needed_size;
-      if ((result != nullptr) || (needed_size == 0))
+      if (result != nullptr)
       {
 #ifdef LEGION_DEBUG
         size_t previous =
@@ -4482,9 +4532,15 @@ namespace Legion {
         legion_assert(needed_size <= previous);
         return result;
       }
+      // Collecting other instances and trying again only helps if the
+      // builder failed because there was not enough space, not if the
+      // instance cannot be made the way that the constraints ask for.
+      // Trying again would also not repeat the checks for those.
+      if ((needed_size == 0) || (*unsat_kind != LEGION_MEMORY_CONSTRAINT))
+        return nullptr;
       GarbageCollector collector(
           collection_lock, manager_lock, runtime->address_space, memory,
-          needed_size, capacity, remaining_capacity, collectable_instances);
+          needed_size, collectable_instances);
       while (!collector.collection_complete())
       {
         LgEvent hole_unique_event;
@@ -4520,10 +4576,10 @@ namespace Legion {
       // which will keep this manager eligible for acquires until the
       // point where we actually end up deleting it
       manager->add_base_gc_ref(MEMORY_MANAGER_REF);
-      // If we're setting the priority to min priority and this is the
-      // owner then add the reference for the manager
-      if ((priority == LEGION_GC_NEVER_PRIORITY) && manager->is_owner())
-        manager->add_base_valid_ref(NEVER_GC_REF);
+      // Tell the manager about the priority that the instance is being
+      // created with, it is the one that decides what can be collected
+      if ((priority != 0) && manager->is_owner())
+        manager->initialize_garbage_collection_priority(priority);
       // Record the manager here as being eligible for collection
       {
         const TreeFieldKey key(manager);
@@ -4534,80 +4590,6 @@ namespace Legion {
         if (priority != LEGION_GC_NEVER_PRIORITY)
           collectable_instances[priority].insert(manager);
       }
-    }
-
-    //--------------------------------------------------------------------------
-    void MemoryManager::notify_collected_instances(
-        const std::vector<PhysicalManager*>& instances)
-    //--------------------------------------------------------------------------
-    {
-      if (is_owner)
-      {
-        AutoLock m_lock(manager_lock);
-        for (PhysicalManager* manager : instances)
-        {
-          const TreeFieldKey key(manager);
-          TreeFieldInstances::iterator current_finder =
-              current_instances.find(key);
-          if (current_finder == current_instances.end())
-            continue;
-          TreeInstances::iterator finder = current_finder->second.find(manager);
-          if (finder == current_finder->second.end())
-            continue;
-          current_finder->second.erase(finder);
-          if (current_finder->second.empty())
-            current_instances.erase(current_finder);
-          if (manager->remove_base_gc_ref(MEMORY_MANAGER_REF))
-            delete manager;
-        }
-      }
-      else
-      {
-        // Send the managers to the owner node to nodify them of the deletion
-        NotifyCollectedInstances rez;
-        {
-          RezCheck z(rez);
-          rez.serialize(memory);
-          rez.serialize<size_t>(instances.size());
-          for (PhysicalManager* manager : instances)
-            rez.serialize(manager->did);
-          for (PhysicalManager* manager : instances)
-            manager->pack_global_ref(rez);
-        }
-        rez.dispatch(owner_space);
-      }
-    }
-
-    //--------------------------------------------------------------------------
-    /*static*/ void NotifyCollectedInstances::handle(
-        Deserializer& derez, AddressSpaceID)
-    //--------------------------------------------------------------------------
-    {
-      DerezCheck z(derez);
-      Memory memory;
-      derez.deserialize(memory);
-      size_t num_instances;
-      derez.deserialize(num_instances);
-      std::vector<PhysicalManager*> instances(num_instances);
-      std::vector<RtEvent> wait_for;
-      for (unsigned idx = 0; idx < num_instances; idx++)
-      {
-        DistributedID did;
-        derez.deserialize(did);
-        RtEvent ready;
-        instances[idx] = runtime->find_or_request_instance_manager(did, ready);
-        if (ready.exists())
-          wait_for.emplace_back(ready);
-      }
-      MemoryManager* manager = runtime->find_memory_manager(memory);
-      if (!wait_for.empty())
-      {
-        const RtEvent wait_on = Runtime::merge_events(wait_for);
-        wait_on.wait();
-      }
-      manager->notify_collected_instances(instances);
-      for (unsigned idx = 0; idx < num_instances; idx++)
-        instances[idx]->unpack_global_ref(derez);
     }
 
     //--------------------------------------------------------------------------
@@ -5270,8 +5252,7 @@ namespace Legion {
         if (collector == nullptr)
           collector = new GarbageCollector(
               collection_lock, manager_lock, runtime->address_space, memory,
-              layout.bytes_used, capacity, remaining_capacity,
-              collectable_instances);
+              layout.bytes_used, collectable_instances);
       } while (!collector->collection_complete());
       if (collector != nullptr)
         delete collector;
@@ -5294,13 +5275,25 @@ namespace Legion {
         PhysicalInstance instance, RtEvent precondition)
     //--------------------------------------------------------------------------
     {
-      const size_t size = instance.get_layout()->bytes_used;
+      free_task_local_instance(
+          instance, precondition, instance.get_layout()->bytes_used);
+    }
+
+    //--------------------------------------------------------------------------
+    void MemoryManager::free_task_local_instance(
+        PhysicalInstance instance, RtEvent precondition, size_t size)
+    //--------------------------------------------------------------------------
+    {
 #ifdef LEGION_DEBUG
       const size_t previous =
 #endif
           remaining_capacity.fetch_add(size);
       legion_assert((previous + size) <= capacity);
+#ifdef LEGION_MALLOC_INSTANCES
+      free_legion_instance(precondition, instance);
+#else
       instance.destroy(precondition);
+#endif
     }
 
     //--------------------------------------------------------------------------
@@ -5820,7 +5813,7 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
-    void MemoryManager::free_legion_instance(
+    bool MemoryManager::free_legion_instance(
         InstanceManager* man, RtEvent defer)
     //--------------------------------------------------------------------------
     {
@@ -5830,11 +5823,16 @@ namespace Legion {
         AutoLock m_lock(manager_lock);
         std::map<InstanceManager*, PhysicalInstance>::iterator finder =
             legion_instances.find(man);
-        legion_assert(finder != legion_instances.end());
+        // We only know about the instances that we allocated for the
+        // instance builder. The instance of an output region comes from
+        // the task that produced it and its manager has to destroy it.
+        if (finder == legion_instances.end())
+          return false;
         instance = finder->second;
         legion_instances.erase(finder);
       }
       free_legion_instance(defer, instance);
+      return true;
     }
 
     //--------------------------------------------------------------------------

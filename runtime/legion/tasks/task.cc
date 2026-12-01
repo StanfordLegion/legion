@@ -317,6 +317,9 @@ namespace Legion {
     //--------------------------------------------------------------------------
     {
       PredicatedOp::activate();
+      // Task objects get recycled so forget the parent task of whatever
+      // this object was used for before, it is filled in again on demand
+      parent_task = nullptr;
       commit_received = false;
       children_commit = false;
       stealable = false;

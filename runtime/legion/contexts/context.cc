@@ -860,6 +860,17 @@ namespace Legion {
         old_unique_event = finder->second.first;
         task_local_instances.erase(finder);
       }
+      else if (!redistrict_only)
+      {
+        // This instance was not made by Legion, e.g. the user passed an
+        // instance of their own to an output region. We are taking it
+        // over and its memory is given back like that of any other
+        // instance when what it turns into is deleted, so that memory
+        // has to be accounted for from now on.
+        MemoryManager* manager =
+            runtime->find_memory_manager(instance.get_location());
+        manager->reserve_instance_capacity(instance.get_layout()->bytes_used);
+      }
       std::vector<Realm::ProfilingRequestSet> requests(num_results);
 #ifdef LEGION_DEBUG
       std::vector<MemoryManager::TaskLocalInstanceAllocator> allocators;
@@ -955,11 +966,7 @@ namespace Legion {
       {
         MemoryManager* manager =
             runtime->find_memory_manager(it.first.get_location());
-#ifdef LEGION_MALLOC_INSTANCES
-        manager->free_legion_instance(safe_effects, it.first);
-#else
         manager->free_task_local_instance(it.first, safe_effects);
-#endif
       }
       task_local_instances.clear();
     }

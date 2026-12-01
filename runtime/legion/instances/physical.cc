@@ -41,7 +41,8 @@ namespace Legion {
         const ReductionOp* op /*= nullptr*/,
         CollectiveMapping* mapping /*=nullptr*/,
         ApEvent p_event /*= ApEvent::NO_AP_EVENT*/,
-        GarbageCollectionState init /*COLLECTABLE_GC_STATE*/)
+        GarbageCollectionState init /*COLLECTABLE_GC_STATE*/,
+        GCPriority priority /*0*/)
       : InstanceManager(
             encode_instance_did(
                 did, (k == EXTERNAL_ATTACHED_INSTANCE_KIND), (redop_id > 0)),
@@ -65,7 +66,8 @@ namespace Legion {
                                            RtUserEvent::NO_RT_USER_EVENT),
         kind(k), producer_event(p_event), gc_state(init), pending_changes(0),
         collection_decided(false), failed_collection_count(0),
-        min_gc_priority(0), added_gc_events(0), valid_references(0),
+        min_gc_priority(priority), eager_after_first_use(false),
+        region_tree_released(false), added_gc_events(0), valid_references(0),
         sent_valid_references(0), received_valid_references(0),
         total_sent_valid_references(0), total_received_valid_references(0),
         collect_lamport_clock(0), pending_collect_lamport_clock(0),
@@ -270,11 +272,59 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
+    void PhysicalManager::activate_eager_priority(void)
+    //--------------------------------------------------------------------------
+    {
+      legion_assert(is_owner());
+      RtUserEvent done_event;
+      RtEvent wait_on;
+      {
+        AutoLock i_lock(inst_lock);
+        if (eager_after_first_use)
+        {
+          // From now on we try to collect the instance as soon as it is
+          // no longer valid, see notify_invalid
+          eager_after_first_use = false;
+          min_gc_priority = LEGION_GC_EAGER_PRIORITY;
+          // No mapper can have set a priority yet so this is the first
+          // priority update for this instance, make sure that any later
+          // ones are only performed once this one is done
+          legion_assert(!priority_update_done.exists());
+          done_event = Runtime::create_rt_user_event();
+          priority_update_done = done_event;
+        }
+        else
+          // Somebody else who is about to use the instance for the first
+          // time as well can still be in the middle of the below
+          wait_on = priority_update_done;
+      }
+      if (!done_event.exists())
+      {
+        if (wait_on.exists() && !wait_on.has_triggered())
+          wait_on.wait();
+        return;
+      }
+      // The nodes that already know about this instance need to check
+      // for that as well, and whoever is about to use the instance has
+      // to know before it starts so wait for them
+      const RtEvent updated = broadcast_garbage_collection_priority_update(
+          LEGION_GC_EAGER_PRIORITY);
+      Runtime::trigger_event(done_event, updated);
+      if (updated.exists() && !updated.has_triggered())
+        updated.wait();
+    }
+
+    //--------------------------------------------------------------------------
     IndividualView* PhysicalManager::find_or_create_instance_top_view(
         InnerContext* own_ctx, AddressSpaceID logical_owner,
         CollectiveMapping* mapping)
     //--------------------------------------------------------------------------
     {
+      // Every view of an instance is made through its owner node, and
+      // the first one is the first time that the instance is used, which
+      // is when eager priority that it was created with takes effect
+      if (is_owner())
+        activate_eager_priority();
       // If we're a replicate context then we want to ignore the specific
       // context DID since there might be several shards on this node
       bool replicated = false;
@@ -1148,6 +1198,9 @@ namespace Legion {
         already_collected = true;
         return false;
       }
+      // Nor can we collect it while it has never-collect priority
+      if (min_gc_priority == LEGION_GC_NEVER_PRIORITY)
+        return false;
       return true;
     }
 
@@ -1538,6 +1591,11 @@ namespace Legion {
         return true;
       if (is_owner())
       {
+        // An instance with never-collect priority is not collected no
+        // matter who asks for it, see also the check below for when the
+        // priority is set while a collection is already in progress
+        if (min_gc_priority == LEGION_GC_NEVER_PRIORITY)
+          return false;
         // Check to see if anyone is already performing a deletion
         // on this manager, if so then deduplicate. A new round may only
         // begin once every waiter of the previous round has drained
@@ -1681,7 +1739,9 @@ namespace Legion {
                   ((total_sent_valid_references + sent_valid_references) !=
                    (total_received_valid_references +
                     received_valid_references)) ||
-                  (collect_lamport_clock > pending_collect_lamport_clock))
+                  (collect_lamport_clock > pending_collect_lamport_clock) ||
+                  // or somebody set never-collect priority in the meantime
+                  (min_gc_priority == LEGION_GC_NEVER_PRIORITY))
               {
                 collection_decided = true;
                 // The clock is not restored: it stays monotonic so the
@@ -1814,6 +1874,74 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
+    void PhysicalManager::initialize_garbage_collection_priority(
+        GCPriority priority)
+    //--------------------------------------------------------------------------
+    {
+      // The owner node is where the garbage collection decisions are
+      // ultimately made
+      legion_assert(is_owner());
+      legion_assert(!is_external_instance());
+      AutoLock i_lock(inst_lock);
+      // This is for the priority that an instance is created with, so no
+      // mapper can have set a priority for it yet
+      legion_assert(mapper_gc_priorities.empty());
+      if (priority == LEGION_GC_EAGER_PRIORITY)
+        // We do not want to collect the instance before it has been used at
+        // all, e.g. when a mapper releases it again after having acquired
+        // it without using it, so eager priority only takes effect once
+        // somebody makes the first view of the instance in order to use
+        // it, see activate_eager_priority
+        eager_after_first_use = true;
+      else
+        min_gc_priority = priority;
+    }
+
+    //--------------------------------------------------------------------------
+    void PhysicalManager::reset_never_priority(void)
+    //--------------------------------------------------------------------------
+    {
+      legion_assert(is_owner());
+      AutoLock i_lock(inst_lock);
+      if (min_gc_priority != LEGION_GC_NEVER_PRIORITY)
+        return;
+      // Any mapper on this node that sets a priority from now on starts
+      // over. The copies of this manager on other nodes keep what their
+      // mappers have set and are not told about this: the instance is
+      // on its way out.
+      mapper_gc_priorities.clear();
+      min_gc_priority = 0;
+    }
+
+    //--------------------------------------------------------------------------
+    void PhysicalManager::release_region_tree(void)
+    //--------------------------------------------------------------------------
+    {
+      legion_assert(is_owner());
+      legion_assert(!is_external_instance());
+      AutoLock i_lock(inst_lock);
+      if (gc_state == COLLECTED_GC_STATE)
+        return;
+      // Nothing can use this instance for anything new, so all that is
+      // left for it is to be collected as soon as whoever still uses it
+      // lets go, see notify_invalid. What the mappers asked for no longer
+      // matters, not even never-collect priority, and they cannot ask for
+      // anything else from now on, see set_garbage_collection_priority.
+      region_tree_released = true;
+      mapper_gc_priorities.clear();
+      eager_after_first_use = false;
+      min_gc_priority = LEGION_GC_EAGER_PRIORITY;
+    }
+
+    //--------------------------------------------------------------------------
+    GCPriority PhysicalManager::get_garbage_collection_priority(void) const
+    //--------------------------------------------------------------------------
+    {
+      AutoLock i_lock(inst_lock, false /*exclusive*/);
+      return min_gc_priority;
+    }
+
+    //--------------------------------------------------------------------------
     RtEvent PhysicalManager::set_garbage_collection_priority(
         MapperID mapper_id, Processor p, GCPriority priority)
     //--------------------------------------------------------------------------
@@ -1821,19 +1949,28 @@ namespace Legion {
       legion_assert(!is_external_instance());
       RtUserEvent done_event;
       RtEvent wait_on, updated;
-      bool remove_never_reference = false;
       bool broadcast_priority_update = false;
+      bool eager_collect = false;
+      bool superseded = false;
       {
         const std::pair<MapperID, Processor> key(mapper_id, p);
         AutoLock i_lock(inst_lock);
         // If this thing is already deleted then there is nothing to do
         if (gc_state == COLLECTED_GC_STATE)
           return RtEvent::NO_RT_EVENT;
+        // Nor is there once the region tree of the instance is gone: the
+        // instance stays at eager priority, see release_region_tree
+        if (region_tree_released)
+          return RtEvent::NO_RT_EVENT;
         if (mapper_gc_priorities.empty())
         {
           // First mapper priority to be set which means we need to update
           // the min_gc_priority to be the initial value
           mapper_gc_priorities.emplace(std::make_pair(key, priority));
+          // It also replaces the priority that the instance was created
+          // with so if that was eager priority and it has not taken
+          // effect yet then now it never will
+          eager_after_first_use = false;
           // Always fall through to send the update because we were
           // effectively in an uninitialized state before
         }
@@ -1889,7 +2026,7 @@ namespace Legion {
           // If we get here then we're changing the minimum priority
           legion_assert(priority != min_gc_priority);
         }
-        // Only deal with never collection refs on the owner node where
+        // Only deal with eager collection on the owner node where
         // the ultimate garbage collection decisions are to be made
         if (is_owner())
         {
@@ -1897,79 +2034,72 @@ namespace Legion {
           {
             // Transitioning to a smaller priority
             legion_assert(LEGION_GC_NEVER_PRIORITY < min_gc_priority);
-            if (priority == LEGION_GC_NEVER_PRIORITY)
-            {
-              // Check the garbage collection state because this is going
-              // to be like an acquire operation
-              switch (gc_state.load())
-              {
-                case VALID_GC_STATE:
-                  break;
-                case COLLECTABLE_GC_STATE:
-                // Garbage collector is trying to eat it, save it!
-                case PENDING_COLLECTED_GC_STATE:
-                  {
-                    gc_state = VALID_GC_STATE;
-                    break;
-                  }
-                default:
-                  std::abort();
-              }
-                // Update the references
-#ifdef LEGION_GC
-              log_base_ref<true>(
-                  VALID_REF_KIND, did, local_space, NEVER_GC_REF, 1);
-#endif
-#ifdef LEGION_DEBUG_GC
-              valid_references++;
-              std::map<ReferenceSource, int>::iterator finder =
-                  detailed_base_valid_references.find(NEVER_GC_REF);
-              if (finder == detailed_base_valid_references.end())
-                detailed_base_valid_references[NEVER_GC_REF] = 1;
-              else
-                finder->second++;
-#else
-              valid_references.fetch_add(1);
-#endif
-            }
             if (min_gc_priority == LEGION_GC_EAGER_PRIORITY)
               // Tell the remote nodes they no longer need to
               // check for each deletion
               broadcast_priority_update = true;
           }
-          else if (min_gc_priority < priority)
-          {
-            // Transitioning to a larger priority
-            if (priority == LEGION_GC_EAGER_PRIORITY)
-            {
-              // If we're eagerly collectable then we try
-              // to delete this now, otherwise eager priority
-              // needs to be broadcasted out to all other nodes
-              // in case they become locally valid and then
-              // invalid they need to know to check for that
-              // as soon as they see it
-              if (!collect(updated, nullptr, &i_lock))
-                broadcast_priority_update = true;
-            }
-            if (min_gc_priority == LEGION_GC_NEVER_PRIORITY)
-              remove_never_reference = true;
-          }
-          // Else we were uninitialize before and this is the
-          // first time a mapper has set the priority
+          else if (
+              (priority == LEGION_GC_EAGER_PRIORITY) &&
+              (min_gc_priority != LEGION_GC_EAGER_PRIORITY))
+            // Transitioning to eager priority
+            eager_collect = true;
+          // Else we are transitioning to a larger priority or we were
+          // uninitialized before and this is the first time a mapper
+          // has set the priority
         }
         min_gc_priority = priority;
-        // Make an event for when the priority updates are done
-        wait_on = priority_update_done;
-        done_event = Runtime::create_rt_user_event();
-        priority_update_done = done_event;
+        if (eager_collect)
+        {
+          // If we're eagerly collectable then we try
+          // to delete this now, otherwise eager priority
+          // needs to be broadcasted out to all other nodes
+          // in case they become locally valid and then
+          // invalid they need to know to check for that
+          // as soon as they see it
+          // Note that this releases the lock: temporarily if it has to
+          // wait for other nodes, during which other priority updates
+          // can be done, and for good if it performs the deletion. We
+          // are not in the chain of priority updates yet so those other
+          // updates do not have to wait for the collection, see below
+          // for when one of them changes the priority in the meantime.
+          if (collect(updated, nullptr, &i_lock))
+          {
+            // The instance has been deleted and we do not have the lock
+            // anymore. There is nothing left to update: the deletion takes
+            // care of removing the instance from the memory manager and
+            // of telling the nodes that know about it.
+            return updated;
+          }
+          // We have the lock again, see if the priority is still what we
+          // set it to or if somebody else has changed it in the meantime
+          if (min_gc_priority == LEGION_GC_EAGER_PRIORITY)
+            broadcast_priority_update = true;
+          else
+          {
+            // They are doing all the updates for the priority that they
+            // set and ours must not undo them afterwards
+            superseded = true;
+            updated = priority_update_done;
+          }
+        }
+        if (!superseded)
+        {
+          // Make an event for when the priority updates are done
+          wait_on = priority_update_done;
+          done_event = Runtime::create_rt_user_event();
+          priority_update_done = done_event;
+        }
       }
+      if (superseded)
+        return updated;
       // If we make it here then we need to do the update
       if (wait_on.exists() && !wait_on.has_triggered())
         wait_on.wait();
       // Perform any updates for this priority
       if (is_owner())
       {
-        memory_manager->set_garbage_collection_priority(this, priority);
+        memory_manager->update_garbage_collection_priority(this);
         if (broadcast_priority_update)
           updated = broadcast_garbage_collection_priority_update(priority);
       }
@@ -1983,13 +2113,12 @@ namespace Legion {
           rez.serialize(priority);
           rez.serialize(done);
           rez.serialize<bool>(false);  // broadcast
+          rez.serialize<bool>(false);  // tree released
           pack_global_ref(rez);
         }
         rez.dispatch(owner_space);
         updated = done;
       }
-      if (remove_never_reference && remove_base_valid_ref(NEVER_GC_REF))
-        std::abort();  // should never end up deleting ourselves
       Runtime::trigger_event(done_event, updated);
       return done_event;
     }
@@ -2008,6 +2137,10 @@ namespace Legion {
       derez.deserialize(done);
       bool broadcast;
       derez.deserialize<bool>(broadcast);
+      bool tree_released;
+      derez.deserialize<bool>(tree_released);
+      // Only the owner finds out that the region tree is gone
+      legion_assert(broadcast || !tree_released);
 
       PhysicalManager* manager = static_cast<PhysicalManager*>(
           runtime->find_distributed_collectable(did));
@@ -2030,8 +2163,8 @@ namespace Legion {
       }
       else
         Runtime::trigger_event(
-            done,
-            manager->broadcast_garbage_collection_priority_update(priority));
+            done, manager->broadcast_garbage_collection_priority_update(
+                      priority, tree_released));
       manager->unpack_global_ref(derez);
     }
 
@@ -2230,6 +2363,13 @@ namespace Legion {
         layout->pack_layout_description(rez, target);
         rez.serialize(redop);
         rez.serialize(kind);
+        // The target was not there for any earlier broadcast of the
+        // priority, in particular it needs to know about eager priority.
+        // This is atomic with adding the target to the remote instances
+        // below, so it sees every broadcast of a later change. The same
+        // goes for whether the region tree of the instance is gone.
+        rez.serialize(min_gc_priority);
+        rez.serialize<bool>(region_tree_released);
         pack_garbage_collection_state(rez, target, false /*need lock*/);
       }
       rez.dispatch(target);
@@ -2278,6 +2418,10 @@ namespace Legion {
       derez.deserialize(redop);
       PhysicalManager::InstanceKind kind;
       derez.deserialize(kind);
+      GCPriority priority;
+      derez.deserialize(priority);
+      bool tree_released;
+      derez.deserialize<bool>(tree_released);
       PhysicalManager::GarbageCollectionState gc_state;
       derez.deserialize(gc_state);
 
@@ -2291,7 +2435,7 @@ namespace Legion {
           PhysicalManager::DeferPhysicalManagerArgs args(
               did, mem, inst, inst_footprint, inst_domain, handle, tree_id,
               layout_id, use_event, unique_event, kind, redop, piece_list,
-              piece_list_size, gc_state);
+              piece_list_size, gc_state, priority, tree_released);
           runtime->issue_runtime_meta_task(
               args, LG_LATENCY_RESPONSE_PRIORITY, precondition);
           return;
@@ -2307,7 +2451,7 @@ namespace Legion {
       PhysicalManager::create_remote_manager(
           did, mem, inst, inst_footprint, inst_domain, piece_list,
           piece_list_size, space_node, tree_id, constraints, use_event,
-          unique_event, kind, redop, gc_state);
+          unique_event, kind, redop, gc_state, priority, tree_released);
     }
 
     //--------------------------------------------------------------------------
@@ -2316,11 +2460,12 @@ namespace Legion {
         IndexSpaceExpression* lx, FieldSpace fs, RegionTreeID tid,
         LayoutConstraintID l, ApEvent use, LgEvent unique, InstanceKind k,
         ReductionOpID r, const void* pl, size_t pl_size,
-        GarbageCollectionState gc)
+        GarbageCollectionState gc, GCPriority p, bool released)
       : LgTaskArgs<DeferPhysicalManagerArgs>(false, true), did(d), mem(m),
         inst(i), footprint(f), local_expr(lx), space(fs), tree_id(tid),
         layout_id(l), use_event(use), unique_event(unique), kind(k), redop(r),
-        piece_list(pl), piece_list_size(pl_size), state(gc)
+        piece_list(pl), piece_list_size(pl_size), state(gc), priority(p),
+        tree_released(released)
     //--------------------------------------------------------------------------
     {
       local_expr->add_base_expression_reference(META_TASK_REF);
@@ -2343,7 +2488,7 @@ namespace Legion {
       create_remote_manager(
           did, mem, inst, footprint, local_expr, piece_list, piece_list_size,
           space_node, tree_id, constraints, use_event, unique_event, kind,
-          redop, state);
+          redop, state, priority, tree_released);
       // Remove the local expression reference if necessary
       if (local_expr->remove_base_expression_reference(META_TASK_REF))
         delete local_expr;
@@ -2363,7 +2508,8 @@ namespace Legion {
         const void* piece_list, size_t piece_list_size,
         FieldSpaceNode* space_node, RegionTreeID tree_id,
         LayoutConstraints* constraints, ApEvent use_event, LgEvent unique_event,
-        InstanceKind kind, ReductionOpID redop, GarbageCollectionState state)
+        InstanceKind kind, ReductionOpID redop, GarbageCollectionState state,
+        GCPriority priority, bool tree_released)
     //--------------------------------------------------------------------------
     {
       LayoutDescription* layout =
@@ -2379,7 +2525,9 @@ namespace Legion {
           did, memory, inst, inst_domain, piece_list, piece_list_size,
           space_node, tree_id, layout, redop, false /*reg now*/, inst_footprint,
           use_event, unique_event, kind, op, nullptr, ApEvent::NO_AP_EVENT,
-          state);
+          state, priority);
+      // Nobody else can see the manager yet
+      man->region_tree_released = tree_released;
       // Hold-off doing the registration until construction is complete
       man->register_with_runtime();
       // Remove the reference we got back on the layout description
@@ -2413,14 +2561,29 @@ namespace Legion {
         deferred_deletion = Runtime::protect_merge_events(gc_events);
       // Now we can release the lock since we're done with the atomic updates
       i_lock->release();
+      // This is the one place where every deletion of an instance that
+      // the memory manager allocated ends up, no matter who asked for
+      // it, so this is where its space becomes available again. We say
+      // so before the memory is actually freed: from then on somebody
+      // else can allocate it and will account for that.
+      if (kind.load() == INTERNAL_INSTANCE_KIND)
+        memory_manager->release_instance_capacity(instance_footprint);
       std::vector<PhysicalInstance::DestroyedField> serdez_fields;
       layout->compute_destroyed_fields(serdez_fields);
       // Handle a small race where the instance name is not ready yet
       if (instance_ready.exists() && !instance_ready.has_triggered())
         instance_ready.wait();
 #ifdef LEGION_MALLOC_INSTANCES
-      if (kind == INTERNAL_INSTANCE_KIND)
-        memory_manager->free_legion_instance(this, deferred_deletion);
+      // The memory manager only frees the instances that it allocated,
+      // the instance of an output region is ours to destroy
+      if ((kind == INTERNAL_INSTANCE_KIND) &&
+          !memory_manager->free_legion_instance(this, deferred_deletion))
+      {
+        if (!serdez_fields.empty())
+          instance.destroy(serdez_fields, deferred_deletion);
+        else
+          instance.destroy(deferred_deletion);
+      }
 #else
       // We can't escape instances with serdez fields since we need to
       // delete them explicity but everything else we can escape
@@ -2474,8 +2637,16 @@ namespace Legion {
       std::vector<PhysicalInstance::DestroyedField> serdez_fields;
       layout->compute_destroyed_fields(serdez_fields);
 #ifdef LEGION_MALLOC_INSTANCES
-      if (kind == INTERNAL_INSTANCE_KIND)
-        memory_manager->free_legion_instance(this, RtEvent::NO_RT_EVENT);
+      // The memory manager only frees the instances that it allocated,
+      // the instance of an output region is ours to destroy
+      if ((kind == INTERNAL_INSTANCE_KIND) &&
+          !memory_manager->free_legion_instance(this, RtEvent::NO_RT_EVENT))
+      {
+        if (!serdez_fields.empty())
+          instance.destroy(serdez_fields);
+        else
+          instance.destroy();
+      }
 #else
       if (!serdez_fields.empty())
         instance.destroy(serdez_fields);
@@ -2487,9 +2658,10 @@ namespace Legion {
 
     //--------------------------------------------------------------------------
     RtEvent PhysicalManager::broadcast_garbage_collection_priority_update(
-        GCPriority priority)
+        GCPriority priority, bool tree_released /*=false*/)
     //--------------------------------------------------------------------------
     {
+      legion_assert(!tree_released || (priority == LEGION_GC_EAGER_PRIORITY));
       std::vector<RtEvent> done_events;
       // Send out the messages to perform the broadcast
       if ((collective_mapping != nullptr) &&
@@ -2507,6 +2679,7 @@ namespace Legion {
             rez.serialize(priority);
             rez.serialize(done);
             rez.serialize<bool>(true);  // broadcast
+            rez.serialize<bool>(tree_released);
             pack_global_ref(rez);
           }
           rez.dispatch(child);
@@ -2517,8 +2690,8 @@ namespace Legion {
       {
         struct UpdateFunctor {
           UpdateFunctor(
-              PhysicalManager* m, std::vector<RtEvent>& d, GCPriority p)
-            : manager(m), done_events(d), priority(p)
+              PhysicalManager* m, std::vector<RtEvent>& d, GCPriority p, bool r)
+            : manager(m), done_events(d), priority(p), tree_released(r)
           { }
           inline void apply(AddressSpaceID target)
           {
@@ -2532,6 +2705,7 @@ namespace Legion {
               rez.serialize(priority);
               rez.serialize(done);
               rez.serialize<bool>(true);  // broadcast
+              rez.serialize<bool>(tree_released);
               manager->pack_global_ref(rez);
             }
             rez.dispatch(target);
@@ -2540,16 +2714,36 @@ namespace Legion {
           PhysicalManager* const manager;
           std::vector<RtEvent>& done_events;
           const GCPriority priority;
+          const bool tree_released;
         };
-        UpdateFunctor functor(this, done_events, priority);
+        UpdateFunctor functor(this, done_events, priority, tree_released);
         map_over_remote_instances(functor);
       }
       RtEvent result;
       if (!done_events.empty())
         result = Runtime::merge_events(done_events);
+      // The owner recorded the priority when it decided on it
+      if (is_owner())
+        return result;
       // Take the lock and perform our local update
       AutoLock i_lock(inst_lock);
-      if (priority != LEGION_GC_EAGER_PRIORITY)
+      if (tree_released)
+      {
+        // The same as on the owner, see release_region_tree: what the
+        // mappers on this node asked for no longer matters and from now
+        // on we ask the owner to collect the instance whenever it is no
+        // longer valid here, see notify_invalid
+        region_tree_released = true;
+        mapper_gc_priorities.clear();
+        min_gc_priority = LEGION_GC_EAGER_PRIORITY;
+      }
+      else if (region_tree_released)
+      {
+        // This is from a priority update that the owner was still in the
+        // middle of when it found out that the region tree is gone, we
+        // already heard about that and the priority stays eager
+      }
+      else if (priority != LEGION_GC_EAGER_PRIORITY)
       {
         // If we have mapper opinions we can reset this to whatever their
         // current opinions are, otherwise we set it to whatever the new

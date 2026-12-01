@@ -2261,7 +2261,8 @@ namespace Legion {
         const PhysicalTraceInfo& trace_info,
         std::set<RtEvent>& map_applied_events, UpdateAnalysis*& analysis,
         const bool collective_rendezvous, const bool record_valid,
-        const bool check_initialized, const bool defer_copies)
+        const bool check_initialized, const bool defer_copies,
+        RtEvent traversal_precondition)
     //--------------------------------------------------------------------------
     {
       // If we are a NO_ACCESS or there are no fields then we are already done
@@ -2283,9 +2284,14 @@ namespace Legion {
           this, index, req, region_node, trace_info, precondition, term_event,
           check_initialized, record_valid);
       analysis->add_reference();
-      const RtEvent views_ready = analysis->convert_views(
+      RtEvent views_ready = analysis->convert_views(
           req.region, targets, &sources, &analysis->usage,
           collective_rendezvous);
+      // The caller can have something else that needs to be done before
+      // this analysis looks at the equivalence sets and the instances
+      if (traversal_precondition.exists())
+        views_ready =
+            Runtime::merge_events(views_ready, traversal_precondition);
       const RtEvent traversal_done = analysis->perform_traversal(
           views_ready, version_info, map_applied_events);
       // Send out any remote updates
@@ -2310,7 +2316,8 @@ namespace Legion {
     //--------------------------------------------------------------------------
     ApEvent Operation::physical_perform_registration(
         RtEvent precondition, UpdateAnalysis* analysis,
-        std::set<RtEvent>& map_applied_events, bool symbolic)
+        std::set<RtEvent>& map_applied_events, bool symbolic,
+        RtEvent* registered_event)
     //--------------------------------------------------------------------------
     {
       // If we are a NO_ACCESS or there are no fields then analysis will be
@@ -2322,6 +2329,10 @@ namespace Legion {
           precondition, analysis->usage, map_applied_events,
           analysis->precondition, analysis->term_event, instances_ready,
           symbolic);
+      // The registration is deferred if its precondition has not triggered
+      // yet, tell the caller when it has actually been done if it wants
+      if (registered_event != nullptr)
+        *registered_event = registered;
       // Perform any output copies (e.g. for restriction) that need to be done
       if (registered.exists() || analysis->has_output_updates())
         analysis->perform_output(registered, map_applied_events);
@@ -2338,7 +2349,8 @@ namespace Legion {
         const InstanceSet& targets, const std::vector<PhysicalManager*>& src,
         const PhysicalTraceInfo& trace_info,
         std::set<RtEvent>& map_applied_events, const bool collective_rendezvous,
-        const bool record_valid, const bool check_initialized)
+        const bool record_valid, const bool check_initialized,
+        RtEvent* registered_event)
     //--------------------------------------------------------------------------
     {
 #ifdef LEGION_DEBUG
@@ -2363,7 +2375,8 @@ namespace Legion {
           trace_info, map_applied_events, analysis, collective_rendezvous,
           record_valid, check_initialized, false /*defer copies*/);
       return physical_perform_registration(
-          registration_precondition, analysis, map_applied_events);
+          registration_precondition, analysis, map_applied_events,
+          false /*symbolic*/, registered_event);
     }
 
     //--------------------------------------------------------------------------
