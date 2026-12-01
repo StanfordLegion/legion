@@ -521,12 +521,14 @@ namespace Legion {
           const PhysicalTraceInfo& trace_info,
           std::set<RtEvent>& map_applied_events, UpdateAnalysis*& analysis,
           const bool collective_rendezvous, const bool record_valid = true,
-          const bool check_initialized = true, const bool defer_copies = true);
+          const bool check_initialized = true, const bool defer_copies = true,
+          RtEvent traversal_precondition = RtEvent::NO_RT_EVENT);
       // Return an event for when the copy-out effects of the
       // registration are done (e.g. for restricted coherence)
       ApEvent physical_perform_registration(
           RtEvent precondition, UpdateAnalysis* analysis,
-          std::set<RtEvent>& map_applied_events, bool symbolic = false);
+          std::set<RtEvent>& map_applied_events, bool symbolic = false,
+          RtEvent* registered_event = nullptr);
       // Same as the two above merged together
       ApEvent physical_perform_updates_and_registration(
           const RegionRequirement& req, const VersionInfo& version_info,
@@ -536,7 +538,8 @@ namespace Legion {
           const PhysicalTraceInfo& trace_info,
           std::set<RtEvent>& map_applied_events,
           const bool collective_rendezvous, const bool record_valid = true,
-          const bool check_initialized = true);
+          const bool check_initialized = true,
+          RtEvent* registered_event = nullptr);
     protected:
       mutable LocalLock op_lock;
       std::atomic<GenerationID> gen;

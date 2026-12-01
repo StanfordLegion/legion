@@ -609,8 +609,6 @@ namespace Legion {
           break;
         case SEND_FREE_EXTERNAL_ALLOCATION:
           break;
-        case SEND_NOTIFY_COLLECTED_INSTANCES:
-          break;
         case SEND_CREATE_MEMORY_POOL_REQUEST:
           return POOL_VIRTUAL_CHANNEL;
         case SEND_CREATE_MEMORY_POOL_RESPONSE:

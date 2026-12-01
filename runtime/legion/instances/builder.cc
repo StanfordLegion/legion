@@ -61,6 +61,9 @@ namespace Legion {
           *unsat_kind = LEGION_FIELD_CONSTRAINT;
         if (unsat_index != nullptr)
           *unsat_index = 0;
+        // We are not going to reuse the hole so it has to be destroyed
+        if (hole.exists())
+          hole.destroy(precondition);
         return nullptr;
       }
       if (realm_layout == nullptr)
@@ -95,6 +98,9 @@ namespace Legion {
             *unsat_index = 0;
           if (footprint != nullptr)
             *footprint = realm_layout->bytes_used;
+          // We are not going to reuse the hole so it has to be destroyed
+          if (hole.exists())
+            hole.destroy(precondition);
           return nullptr;
         }
       }

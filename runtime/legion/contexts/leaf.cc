@@ -1757,7 +1757,10 @@ namespace Legion {
                 std::make_pair(unique_event, true /*escaping*/);
             return instance;
           }
-          instance.destroy(use_event);  // Can't use so destroy immediately
+          // Can't use so destroy immediately and give its space back.
+          // The instance cannot tell us its size before its allocation
+          // is ready, but we know what we asked for.
+          manager->free_task_local_instance(instance, use_event, footprint);
           if (can_fail)
             return PhysicalInstance::NO_INST;
           Error error(LEGION_RESOURCE_EXCEPTION);
@@ -2127,11 +2130,7 @@ namespace Legion {
         }
         MemoryManager* manager =
             runtime->find_memory_manager(it.first.get_location());
-#ifdef LEGION_MALLOC_INSTANCES
-        manager->free_legion_instance(safe_effects, it.first);
-#else
         manager->free_task_local_instance(it.first, safe_effects);
-#endif
       }
       task_local_instances.clear();
       for (const std::map<std::pair<Memory, bool>, MemoryPool*>::value_type&

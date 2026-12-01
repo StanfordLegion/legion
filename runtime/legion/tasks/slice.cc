@@ -500,6 +500,8 @@ namespace Legion {
       derez.deserialize(index_owner);
       derez.deserialize(remote_unique_id);
       parent_ctx = InnerContext::unpack_inner_context(derez);
+      // Any points that we make ourselves get their parent task from us
+      parent_task = parent_ctx->get_task();
       derez.deserialize(internal_space);
       LegionSpy::log_slice_slice(remote_unique_id, get_unique_id());
       if (implicit_profiler != nullptr)

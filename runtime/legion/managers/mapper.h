@@ -231,6 +231,7 @@ namespace Legion {
     public:  // handling mapper calls
       void invoke_handle_message(Mapper::MapperMessage* message);
       void invoke_handle_task_result(Mapper::MapperTaskResult& result);
+      void invoke_handle_instance_collection(PhysicalManager* manager);
     public:
       // Instance deletion subscriber methods
       virtual void notify_instance_deletion(PhysicalManager* manager) override;

@@ -353,6 +353,29 @@ namespace Legion {
         legion_assert(is_owner);
         remaining_capacity.fetch_add(size);
       }
+      // Account for an instance in this memory that was not allocated
+      // through the memory manager but that an instance manager is
+      // responsible for from now on and gives back when it deletes it
+      inline void reserve_instance_capacity(size_t size)
+      {
+        legion_assert(is_owner);
+#ifdef LEGION_DEBUG
+        const size_t previous =
+#endif
+            remaining_capacity.fetch_sub(size);
+        legion_assert(size <= previous);
+      }
+      // The space of an instance that the instance manager is deleting
+      // becomes available again, see PhysicalManager::perform_deletion
+      inline void release_instance_capacity(size_t size)
+      {
+        legion_assert(is_owner);
+#ifdef LEGION_DEBUG
+        const size_t previous =
+#endif
+            remaining_capacity.fetch_add(size);
+        legion_assert((previous + size) <= capacity);
+      }
     public:
       void find_shutdown_preconditions(std::set<ApEvent>& preconditions);
       void prepare_for_shutdown(void);
@@ -427,12 +450,9 @@ namespace Legion {
           std::vector<MappingInstance>& results, bool acquire,
           bool tight_bounds, bool remote = false);
       void release_tree_instances(RegionTreeID tid);
-      void set_garbage_collection_priority(
-          PhysicalManager* manager, GCPriority priority);
+      void update_garbage_collection_priority(PhysicalManager* manager);
       void record_created_instance(
           PhysicalManager* manager, bool acquire, GCPriority priority);
-      void notify_collected_instances(
-          const std::vector<PhysicalManager*>& instances);
     public:
       size_t compute_future_alignment(size_t size) const;
       FutureInstance* create_future_instance(
@@ -447,6 +467,10 @@ namespace Legion {
       void free_task_local_instance(
           PhysicalInstance instance,
           RtEvent precondition = RtEvent::NO_RT_EVENT);
+      // For an instance that cannot be asked for its size yet because
+      // its allocation is not ready
+      void free_task_local_instance(
+          PhysicalInstance instance, RtEvent precondition, size_t size);
       size_t query_available_memory(void);
       MemoryPool* create_memory_pool(
           UniqueID creator_uid, TaskTreeCoordinates& coordinates,
@@ -514,7 +538,8 @@ namespace Legion {
           LgEvent unique_event, bool needs_defer = true);
       void record_legion_instance(
           InstanceManager* manager, PhysicalInstance instance);
-      void free_legion_instance(InstanceManager* manager, RtEvent deferred);
+      // Returns false if this is not an instance that we allocated
+      bool free_legion_instance(InstanceManager* manager, RtEvent deferred);
       void free_legion_instance(
           RtEvent deferred, PhysicalInstance inst, bool needs_defer = true);
 #endif
@@ -647,8 +672,7 @@ namespace Legion {
       public:
         GarbageCollector(
             LocalLock& collection_lock, LocalLock& manager_lock,
-            AddressSpaceID local, Memory memory, size_t needed, size_t capacity,
-            std::atomic<size_t>& remaining,
+            AddressSpaceID local, Memory memory, size_t needed,
             std::map<
                 GCPriority, std::set<PhysicalManager*>,
                 std::greater<GCPriority> >& collectables);
@@ -665,7 +689,6 @@ namespace Legion {
         }
       protected:
         void sort_next_priority_holes(bool advance = true);
-        void update_capacity(size_t size);
       protected:
         struct Range {
         public:
@@ -684,8 +707,6 @@ namespace Legion {
         const Memory memory;
         const AddressSpaceID local_space;
         const size_t needed_size;
-        const size_t capacity;
-        std::atomic<size_t>& remaining_capacity;
       protected:
         std::vector<PhysicalManager*> small_holes, perfect_holes;
         std::map<size_t, std::vector<PhysicalManager*> > large_holes;

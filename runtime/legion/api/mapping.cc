@@ -1957,14 +1957,16 @@ namespace Legion {
       Internal::PhysicalManager* manager = instance.impl->as_physical_manager();
       Internal::RtEvent collected;
       const bool result = manager->collect(collected);
+      // Note that we do not need to tell the memory manager about a
+      // successful collection here. The deletion performed by the owner
+      // (see PhysicalManager::perform_deletion) unregisters the instance
+      // from its memory manager itself, either immediately or as soon as
+      // the last user of the instance is done, and that is the only place
+      // which is allowed to remove it since it also owns the reference
+      // that the memory manager holds on the instance.
       if (result)
-      {
-        // Tell the memory that the instance has been collected
-        std::vector<Internal::PhysicalManager*> collected_instance(1, manager);
-        manager->memory_manager->notify_collected_instances(collected_instance);
         // Wait for the collection to be done
         collected.wait();
-      }
       return result;
     }
 
@@ -1979,9 +1981,6 @@ namespace Legion {
         return;
       AutoMapperCall call(ctx, Internal::MAPPER_COLLECT_INSTANCES_CALL);
       std::vector<Internal::RtEvent> wait_for;
-      std::map<
-          Internal::MemoryManager*, std::vector<Internal::PhysicalManager*> >
-          to_notify;
       for (unsigned idx = 0; idx < instances.size(); idx++)
       {
         collected[idx] = false;
@@ -1991,19 +1990,14 @@ namespace Legion {
           continue;
         Internal::RtEvent instance_collected;
         Internal::PhysicalManager* manager = inst->as_physical_manager();
+        // No need to notify the memory managers, see collect_instance
         if (manager->collect(instance_collected))
         {
           collected[idx] = true;
-          to_notify[manager->memory_manager].emplace_back(manager);
           if (instance_collected.exists())
             wait_for.emplace_back(instance_collected);
         }
       }
-      // Notify all the memory managers of the collection
-      for (const std::pair<
-               Internal::MemoryManager* const,
-               std::vector<Internal::PhysicalManager*> >& it : to_notify)
-        it.first->notify_collected_instances(it.second);
       if (!wait_for.empty())
       {
         const Internal::RtEvent wait_on =

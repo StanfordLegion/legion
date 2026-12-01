@@ -14,6 +14,7 @@
  */
 
 #include "legion/tasks/single.h"
+#include "legion/analysis/update.h"
 #include "legion/contexts/leaf.h"
 #include "legion/contexts/replicate.h"
 #include "legion/api/future_impl.h"
@@ -2237,6 +2238,9 @@ namespace Legion {
       region_preconditions.resize(region_count);
       if (region_count > 0)
       {
+        // When this task has been registered as a user of its instances,
+        // which can be later than now if the registration is deferred
+        std::vector<RtEvent> registered_events;
         if (regions.size() == 1 && output_regions.empty())
         {
           if (!no_access_regions[0] && !virtual_mapped[0])
@@ -2249,12 +2253,16 @@ namespace Legion {
                 std::binary_search(
                     check_collective_regions.begin(),
                     check_collective_regions.end(), 0);
+            RtEvent registered;
             region_preconditions.back() =
                 physical_perform_updates_and_registration(
                     regions[0], version_infos[0], 0, init_precondition,
                     single_task_termination, physical_instances[0],
                     source_instances[0], PhysicalTraceInfo(trace_info, 0),
-                    map_applied_conditions, check_collective, record_valid);
+                    map_applied_conditions, check_collective, record_valid,
+                    true /*check initialized*/, &registered);
+            if (registered.exists())
+              registered_events.emplace_back(registered);
           }
         }
         else
@@ -2323,14 +2331,20 @@ namespace Legion {
           }
           for (const unsigned& region_idx : performed_regions)
           {
+            RtEvent registered;
             region_preconditions[region_idx] = physical_perform_registration(
                 reg_pre[region_idx], analyses[region_idx],
                 map_applied_conditions,
-                logical_regions.is_output_created(region_idx));
+                logical_regions.is_output_created(region_idx), &registered);
+            if (registered.exists())
+              registered_events.emplace_back(registered);
           }
         }
         if (perform_postmap)
-          perform_post_mapping(trace_info);
+          perform_post_mapping(
+              trace_info, registered_events.empty() ?
+                              RtEvent::NO_RT_EVENT :
+                              Runtime::merge_events(registered_events));
       }  // if (!regions.empty())
       if (is_recording())
       {
@@ -2373,7 +2387,8 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
-    void SingleTask::perform_post_mapping(const TraceInfo& trace_info)
+    void SingleTask::perform_post_mapping(
+        const TraceInfo& trace_info, RtEvent registered)
     //--------------------------------------------------------------------------
     {
       Mapper::PostMapInput input;
@@ -2527,9 +2542,12 @@ namespace Legion {
         // TODO: Implement physical tracing for postmapped regions
         if (is_recording())
           std::abort();
-        // Register this with a no-event so that the instance can
-        // be used as soon as it is valid from the copy to it
-        // We also use read-only privileges to ensure that it doesn't
+        // All that post-mapping needs is for the copies that bring these
+        // instances up to date to be issued once this task is done, and
+        // for the instances to be recorded as valid instances for the
+        // region. The copies record themselves as users of the instances
+        // so there is no user of our own to register for them.
+        // We use read-only privileges to ensure that it doesn't
         // invalidate the other valid instances
         const PrivilegeMode mode = regions[idx].privilege;
         regions[idx].privilege = LEGION_READ_ONLY;
@@ -2539,12 +2557,34 @@ namespace Legion {
           physical_convert_sources(
               regions[idx], output.source_instances[idx], sources,
               runtime->safe_mapper ? &acquired_instances : nullptr);
-        physical_perform_updates_and_registration(
-            regions[idx], local_version_info, idx,
-            single_task_termination /*wait for task to be done*/,
-            ApEvent::NO_AP_EVENT /*done immediately*/, result, sources,
-            PhysicalTraceInfo(trace_info, idx), map_applied_conditions,
-            false /*check for collectives*/, false /*track effects*/);
+        // Unlike the instances chosen in map_task, every post-mapped
+        // instance is updated for all the fields of the region requirement
+        // that it has space for, so several of them can have the same
+        // field. The update analysis needs each field to be represented
+        // by exactly one instance so we update them one at a time.
+        for (unsigned inst_idx = 0; inst_idx < result.size(); inst_idx++)
+        {
+          InstanceSet target;
+          target.add_instance(result[inst_idx]);
+          UpdateAnalysis* analysis = nullptr;
+          // The copies that this issues have to be recorded on the
+          // instances of this task after the task itself, or the task
+          // would end up waiting for copies that are waiting for the task,
+          // so the analysis has to come after the task's own registration
+          const RtEvent updated = physical_perform_updates(
+              regions[idx], local_version_info, idx,
+              single_task_termination /*wait for task to be done*/,
+              ApEvent::NO_AP_EVENT /*no user to register*/, target, sources,
+              PhysicalTraceInfo(trace_info, idx), map_applied_conditions,
+              analysis, false /*check for collectives*/, true /*record valid*/,
+              true /*check initialized*/, true /*defer copies*/, registered);
+          // There is no registration afterwards that would wait for the
+          // updates to be issued so the mapping has to wait for them itself
+          if (updated.exists())
+            map_applied_conditions.insert(updated);
+          if ((analysis != nullptr) && analysis->remove_reference())
+            delete analysis;
+        }
         regions[idx].privilege = mode;
       }
     }
