@@ -3925,6 +3925,7 @@ namespace Legion {
       bool is_mut)
   //--------------------------------------------------------------------------
   {
+    Internal::ImplicitReferenceTracker tracker;
     runtime->attach_semantic_information(handle, tag, buffer, size, is_mut);
   }
 
@@ -3934,6 +3935,7 @@ namespace Legion {
       bool is_mut)
   //--------------------------------------------------------------------------
   {
+    Internal::ImplicitReferenceTracker tracker;
     runtime->attach_semantic_information(handle, tag, buffer, size, is_mut);
   }
 
@@ -4013,6 +4015,7 @@ namespace Legion {
       bool can_fail, bool wait_until)
   //--------------------------------------------------------------------------
   {
+    Internal::ImplicitReferenceTracker tracker;
     return runtime->retrieve_semantic_information(
         handle, tag, result, size, can_fail, wait_until);
   }
@@ -4023,6 +4026,7 @@ namespace Legion {
       bool can_fail, bool wait_until)
   //--------------------------------------------------------------------------
   {
+    Internal::ImplicitReferenceTracker tracker;
     return runtime->retrieve_semantic_information(
         handle, tag, result, size, can_fail, wait_until);
   }
@@ -4033,6 +4037,7 @@ namespace Legion {
       bool can_fail, bool wait_until)
   //--------------------------------------------------------------------------
   {
+    Internal::ImplicitReferenceTracker tracker;
     return runtime->retrieve_semantic_information(
         handle, tag, result, size, can_fail, wait_until);
   }
@@ -4043,6 +4048,7 @@ namespace Legion {
       size_t& size, bool can_fail, bool wait_until)
   //--------------------------------------------------------------------------
   {
+    Internal::ImplicitReferenceTracker tracker;
     return runtime->retrieve_semantic_information(
         handle, fid, tag, result, size, can_fail, wait_until);
   }
@@ -4053,6 +4059,7 @@ namespace Legion {
       bool can_fail, bool wait_until)
   //--------------------------------------------------------------------------
   {
+    Internal::ImplicitReferenceTracker tracker;
     return runtime->retrieve_semantic_information(
         handle, tag, result, size, can_fail, wait_until);
   }
@@ -4063,6 +4070,7 @@ namespace Legion {
       bool can_fail, bool wait_until)
   //--------------------------------------------------------------------------
   {
+    Internal::ImplicitReferenceTracker tracker;
     return runtime->retrieve_semantic_information(
         part, tag, result, size, can_fail, wait_until);
   }

@@ -96,12 +96,8 @@ namespace Legion {
       }
       else  // add a resource reference to remove once this manager is set
         add_base_valid_ref(PENDING_UNBOUND_REF);
-      // If we're in a pending collectable state, then add a reference
-      if (gc_state == PENDING_COLLECTED_GC_STATE)
-      {
-        legion_assert(!is_owner());
-        add_base_resource_ref(PENDING_COLLECTIVE_REF);
-      }
+      // Only a copy of the manager on another node can start out pending
+      legion_assert((gc_state != PENDING_COLLECTED_GC_STATE) || !is_owner());
       if (!is_owner() && !is_external_instance())
         memory_manager->register_remote_instance(this);
 #ifdef LEGION_GC
@@ -1549,7 +1545,16 @@ namespace Legion {
               // neither the counts nor the clock can protect it. Failing
               // the round makes the retry fan out over the full set of
               // instances including this one.
-              failed_collection_count.fetch_add(1);
+              // None of that can happen once the region tree of the
+              // instance is gone: there are no equivalence sets or output
+              // regions left that could send the new instance a valid
+              // reference, and it cannot acquire one on its own because
+              // it starts out pending and has to ask us. So there is
+              // nothing to protect against and the round can go ahead,
+              // which matters because nobody would retry it for an
+              // instance that has no users left.
+              if (!region_tree_released)
+                failed_collection_count.fetch_add(1);
               rez.serialize(gc_state);
               break;
             }

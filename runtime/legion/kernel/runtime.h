@@ -615,11 +615,14 @@ namespace Legion {
       FieldSpaceNode* create_node(
           FieldSpace space, RtEvent initialized, Provenance* provenance,
           CollectiveMapping* mapping, Deserializer& derez);
+      // If requested, the caller owns the returned node's LIVE_NODE_REF.
       RegionNode* create_node(
           LogicalRegion r, PartitionNode* par, RtEvent initialized,
           DistributedID did, Provenance* provenance = nullptr,
-          CollectiveMapping* mapping = nullptr);
-      PartitionNode* create_node(LogicalPartition p, RegionNode* par);
+          CollectiveMapping* mapping = nullptr,
+          bool add_live_reference = false);
+      PartitionNode* create_node(
+          LogicalPartition p, RegionNode* par, bool add_live_reference = false);
     public:
       void record_pending_index_space(DistributedID space);
       void record_pending_partition(DistributedID pid);
@@ -631,6 +634,9 @@ namespace Legion {
       void revoke_pending_field_space(DistributedID space);
       void revoke_pending_region_tree(RegionTreeID tree);
     public:
+      // Fallible lookups hold a GC reference on each non-null result until
+      // the active implicit reference tracker drains. Fallible lookups
+      // cannot be combined with initialization deferral.
       IndexSpaceNode* get_node(
           IndexSpace space, RtEvent* defer = nullptr,
           const bool can_fail = false, const bool first = true);
@@ -651,6 +657,20 @@ namespace Legion {
           RegionTreeID tid, bool can_fail = false, bool first = true);
       // Request but don't block
       RtEvent find_or_request_node(IndexSpace space, AddressSpaceID target);
+    private:
+      // Acquires a LIVE_NODE_REF for the caller. A distributed acquire
+      // can release and reacquire lookup.
+      bool acquire_node_reference(
+          DistributedCollectable* node, AutoLock& lookup);
+      // Called with lookup_lock held.
+      template<typename NODE>
+      NODE* retain_lookup_result(
+          NODE* node, AutoLock& lookup, bool can_fail,
+          RtEvent* initialized = nullptr);
+      // Hands an uninitialized node back through defer when one is given.
+      template<typename NODE>
+      NODE* wait_for_node_initialization(
+          NODE* node, RtEvent initialized, RtEvent* defer = nullptr);
     public:
       void remove_node(IndexSpace space);
       void remove_node(IndexPartition part);

@@ -40,6 +40,7 @@ namespace Legion {
       if (implicit_reference_tracker == this)
         pop_reference_tracker();
       legion_assert(live_expressions.empty());
+      legion_assert(live_nodes.empty());
       legion_assert(invalid_operations.empty());
     }
 
@@ -69,6 +70,7 @@ namespace Legion {
       legion_assert(implicit_reference_tracker == this);
       legion_assert(&next != this);
       legion_assert(next.live_expressions.empty());
+      legion_assert(next.live_nodes.empty());
       legion_assert(next.invalid_operations.empty());
       legion_assert(next.previous == nullptr);
       legion_assert(!next.pending_invalidation);
@@ -86,6 +88,13 @@ namespace Legion {
         if (expr_ptr->remove_base_expression_reference(LIVE_EXPR_REF))
           delete expr_ptr;
       live_expressions.clear();
+      while (!live_nodes.empty())
+      {
+        DistributedCollectable* node = live_nodes.back();
+        live_nodes.pop_back();
+        if (node->remove_base_gc_ref(LIVE_NODE_REF))
+          delete node;
+      }
       invalidate_operations();
     }
 
@@ -609,6 +618,24 @@ namespace Legion {
       // impossible under the caller contract (see add_gc_reference)
       if (!acquire_global(cnt, source, detailed_base_gc_references))
         std::abort();
+    }
+
+    //--------------------------------------------------------------------------
+    bool DistributedCollectable::check_add_base_gc_ref_internal(
+        ReferenceSource source, int cnt)
+    //--------------------------------------------------------------------------
+    {
+      AutoLock gc(gc_lock);
+      if (gc_references == 0)
+        return false;
+      gc_references += cnt;
+      std::map<ReferenceSource, int>::iterator finder =
+          detailed_base_gc_references.find(source);
+      if (finder == detailed_base_gc_references.end())
+        detailed_base_gc_references[source] = cnt;
+      else
+        finder->second += cnt;
+      return true;
     }
 
     //--------------------------------------------------------------------------
