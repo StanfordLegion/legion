@@ -89,7 +89,8 @@ namespace Legion {
       POINTWISE_DEPENDENCE_REF = 38,
       UNBOUNDED_POOL_REF = 39,
       TOP_LEVEL_REF = 40,
-      LAST_SOURCE_REF = 41,
+      LIVE_NODE_REF = 41,
+      LAST_SOURCE_REF = 42,
     };
 
     enum ReferenceKind {
@@ -141,6 +142,7 @@ namespace Legion {
       "Pointwise Dependence Reference",             \
       "Unbounded Pool Reference",                   \
       "Top Level Task Reference",                   \
+      "Live Tree Node Reference",                   \
   }
 
     /**
@@ -185,6 +187,7 @@ namespace Legion {
           delete;
     public:
       static inline void record_live_expression(IndexSpaceExpression* expr);
+      static inline void record_live_node(DistributedCollectable* node);
       static inline void record_invalid_operation(IndexSpaceOperation* op);
       void push_reference_tracker(void);
       void pop_reference_tracker(void);
@@ -197,6 +200,7 @@ namespace Legion {
       void drain_tracked_references(void);
     private:
       std::vector<IndexSpaceExpression*> live_expressions;
+      std::vector<DistributedCollectable*> live_nodes;
       std::vector<IndexSpaceOperation*> invalid_operations;
       ImplicitReferenceTracker* previous = nullptr;
       bool pending_invalidation = false;
@@ -266,6 +270,8 @@ namespace Legion {
       // Atomic check and increment operations
       inline bool check_global_and_increment(ReferenceSource src, int cnt = 1);
       inline bool check_global_and_increment(DistributedID source, int cnt = 1);
+      // Adds references only if some are already held; never blocks
+      inline bool check_add_base_gc_ref(ReferenceSource source, int cnt = 1);
       friend class DistributedGlobalAcquireRequest;
       friend class DistributedGlobalAcquireResponse;
       friend class DistributedDowngradeRequest;
@@ -293,6 +299,7 @@ namespace Legion {
 #else
     private:
       void add_base_gc_ref_internal(ReferenceSource source, int cnt);
+      bool check_add_base_gc_ref_internal(ReferenceSource source, int cnt);
       void add_nested_gc_ref_internal(DistributedID source, int cnt);
       bool remove_base_gc_ref_internal(ReferenceSource source, int cnt);
       bool remove_nested_gc_ref_internal(DistributedID source, int cnt);

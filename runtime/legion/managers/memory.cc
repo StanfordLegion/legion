@@ -697,7 +697,7 @@ namespace Legion {
     RtEvent ConcretePool::escape_range(
         unsigned index, size_t num_results, PhysicalInstance* results,
         LgEvent* unique_events, const Realm::InstanceLayoutGeneric** layouts,
-        UniqueID creator_uid)
+        UniqueID creator_uid, bool releasing /*= false*/)
     //--------------------------------------------------------------------------
     {
       // Should have handled escaping detection earlier
@@ -820,8 +820,9 @@ namespace Legion {
       if ((prev_index != index) || (index != next_index))
       {
         // Shouldn't be here if we're released because each allocated range
-        // should have exactly one backing instance
-        legion_assert(!released);
+        // should have exactly one backing instance, unless this is the
+        // release itself which is what gives each of them one of its own
+        legion_assert(!released || releasing);
         std::vector<LgEvent> extra_unique_events;
         std::vector<const Realm::InstanceLayoutGeneric*> extra_layouts;
         if (prev_index != index)
@@ -1017,7 +1018,7 @@ namespace Legion {
           const Realm::InstanceLayoutGeneric* layout = entry.first.get_layout();
           const RtEvent ready = escape_range(
               entry.second, 1 /*num results*/, &backing_instance, &unique_event,
-              &layout, creator);
+              &layout, creator, true /*releasing*/);
           new_backing_instances.emplace(
               backing_instance,
               BackingInstance{layout->bytes_used, ready, unique_event});
@@ -2857,9 +2858,11 @@ namespace Legion {
             std::atomic<bool>* remote_success;
             derez.deserialize(remote_success);
             MappingInstance result;
-            size_t local_footprint;
-            LayoutConstraintKind local_kind;
-            unsigned local_index;
+            // These go back in the response even if nothing below sets
+            // them, so start from what a caller on this node starts from
+            size_t local_footprint = 0;
+            LayoutConstraintKind local_kind = LEGION_SPECIALIZED_CONSTRAINT;
+            unsigned local_index = 0;
             RtEvent safe_for_unbounded_pools;
             bool success = create_physical_instance(
                 constraints, regions, coordinates, result, processor,
@@ -2937,9 +2940,11 @@ namespace Legion {
             LayoutConstraints* constraints =
                 runtime->find_layout_constraints(layout_id);
             MappingInstance result;
-            size_t local_footprint;
-            LayoutConstraintKind local_kind;
-            unsigned local_index;
+            // These go back in the response even if nothing below sets
+            // them, so start from what a caller on this node starts from
+            size_t local_footprint = 0;
+            LayoutConstraintKind local_kind = LEGION_SPECIALIZED_CONSTRAINT;
+            unsigned local_index = 0;
             RtEvent safe_for_unbounded_pools;
             bool success = create_physical_instance(
                 constraints, regions, coordinates, result, processor,
@@ -3014,9 +3019,11 @@ namespace Legion {
             std::atomic<bool>* remote_created;
             derez.deserialize(remote_created);
             MappingInstance result;
-            size_t local_footprint;
-            LayoutConstraintKind local_kind;
-            unsigned local_index;
+            // These go back in the response even if nothing below sets
+            // them, so start from what a caller on this node starts from
+            size_t local_footprint = 0;
+            LayoutConstraintKind local_kind = LEGION_SPECIALIZED_CONSTRAINT;
+            unsigned local_index = 0;
             bool created;
             RtEvent safe_for_unbounded_pools;
             bool success = find_or_create_physical_instance(
@@ -3095,9 +3102,11 @@ namespace Legion {
             LayoutConstraints* constraints =
                 runtime->find_layout_constraints(layout_id);
             MappingInstance result;
-            size_t local_footprint;
-            LayoutConstraintKind local_kind;
-            unsigned local_index;
+            // These go back in the response even if nothing below sets
+            // them, so start from what a caller on this node starts from
+            size_t local_footprint = 0;
+            LayoutConstraintKind local_kind = LEGION_SPECIALIZED_CONSTRAINT;
+            unsigned local_index = 0;
             bool created;
             RtEvent safe_for_unbounded_pools;
             bool success = find_or_create_physical_instance(
@@ -3545,7 +3554,11 @@ namespace Legion {
         TreeFieldKey lower_bound(tree_id, 0);
         if (!constraints.field_constraint.field_set.empty())
         {
-          RegionNode* root = runtime->get_tree(tree_id);
+          // The mapper can still be holding the name of a region whose
+          // region tree has been deleted, then there is nothing to find
+          RegionNode* root = runtime->get_tree(tree_id, true /*can fail*/);
+          if (root == nullptr)
+            return false;
           std::vector<unsigned> indexes(
               constraints.field_constraint.field_set.size());
           root->column_source->get_field_indexes(
@@ -3610,7 +3623,15 @@ namespace Legion {
               release_candidate_references(candidates);
               return false;
             }
-            RegionNode* node = runtime->get_node(region);
+            // Same as for the region tree above, there is nothing to
+            // find for a region that does not exist anymore
+            RegionNode* node = runtime->get_node(
+                region, true /*need check*/, true /*can fail*/);
+            if (node == nullptr)
+            {
+              release_candidate_references(candidates);
+              return false;
+            }
             region_exprs.insert(node->row_source);
           }
           IndexSpaceExpression* space_expr =
@@ -3682,7 +3703,11 @@ namespace Legion {
         TreeFieldKey lower_bound(tree_id, 0);
         if (!constraints.field_constraint.field_set.empty())
         {
-          RegionNode* root = runtime->get_tree(tree_id);
+          // The mapper can still be holding the name of a region whose
+          // region tree has been deleted, then there is nothing to find
+          RegionNode* root = runtime->get_tree(tree_id, true /*can fail*/);
+          if (root == nullptr)
+            return;
           std::vector<unsigned> indexes(
               constraints.field_constraint.field_set.size());
           root->column_source->get_field_indexes(
@@ -3746,7 +3771,15 @@ namespace Legion {
               release_candidate_references(candidates);
               return;
             }
-            RegionNode* node = runtime->get_node(region);
+            // Same as for the region tree above, there is nothing to
+            // find for a region that does not exist anymore
+            RegionNode* node = runtime->get_node(
+                region, true /*need check*/, true /*can fail*/);
+            if (node == nullptr)
+            {
+              release_candidate_references(candidates);
+              return;
+            }
             region_exprs.insert(node->row_source);
           }
           IndexSpaceExpression* space_expr =
@@ -3815,7 +3848,11 @@ namespace Legion {
         TreeFieldKey lower_bound(tree_id, 0);
         if (!constraints.field_constraint.field_set.empty())
         {
-          RegionNode* root = runtime->get_tree(tree_id);
+          // The mapper can still be holding the name of a region whose
+          // region tree has been deleted, then there is nothing to find
+          RegionNode* root = runtime->get_tree(tree_id, true /*can fail*/);
+          if (root == nullptr)
+            return false;
           std::vector<unsigned> indexes(
               constraints.field_constraint.field_set.size());
           root->column_source->get_field_indexes(
@@ -3861,7 +3898,15 @@ namespace Legion {
             release_candidate_references(candidates);
             return false;
           }
-          RegionNode* node = runtime->get_node(region);
+          // Same as for the region tree above, there is nothing to
+          // find for a region that does not exist anymore
+          RegionNode* node =
+              runtime->get_node(region, true /*need check*/, true /*can fail*/);
+          if (node == nullptr)
+          {
+            release_candidate_references(candidates);
+            return false;
+          }
           region_exprs.insert(node->row_source);
         }
         IndexSpaceExpression* space_expr =
@@ -4302,7 +4347,11 @@ namespace Legion {
             GCPriority, std::set<PhysicalManager*>,
             std::greater<GCPriority>>::iterator next =
             collectable_instances.lower_bound(current_priority);
-        if ((next->first == current_priority) && advance)
+        // There can be nothing left at or below the current priority,
+        // e.g. if all the instances with the lowest priority that we
+        // have looked at have been deleted since we looked at them
+        if ((next != collectable_instances.end()) &&
+            (next->first == current_priority) && advance)
           next = std::next(next);
         if (next != collectable_instances.end())
         {

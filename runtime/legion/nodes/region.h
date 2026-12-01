@@ -263,6 +263,8 @@ namespace Legion {
       virtual bool track_refinements(void) const;
       virtual size_t get_num_children(void) const;
       virtual void send_node(Serializer& rez, AddressSpaceID target);
+      void send_node(
+          Serializer& rez, AddressSpaceID target, bool pack_creation_flag);
       static void handle_node_creation(
           Deserializer& derez, AddressSpaceID source);
     public:

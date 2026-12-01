@@ -1203,10 +1203,12 @@ namespace Legion {
       DerezCheck z(derez);
       RtUserEvent to_trigger;
       derez.deserialize(to_trigger);
-      Runtime::trigger_event(to_trigger);
       IndexSpace handle;
       derez.deserialize(handle);
-      IndexSpaceNode* node = runtime->get_node(handle);
+      RtEvent initialized;
+      IndexSpaceNode* node = runtime->get_node(handle, &initialized);
+      legion_assert(node != nullptr);
+      Runtime::trigger_event(to_trigger);
       bool valid;
       derez.deserialize(valid);
       bool recurse;
@@ -3389,7 +3391,13 @@ namespace Legion {
                 target->collective_mapping->find_nearest(source));
           }
         }
-        // Now send back the results
+        // A live lookup holds the node globally. Sending an index partition
+        // also requires that its index tree remain valid.
+        if (!target->check_valid_and_increment(REGION_TREE_REF))
+        {
+          Runtime::trigger_event(to_trigger);
+          return;
+        }
         IndexPartitionReturn rez;
         {
           RezCheck z(rez);
@@ -3399,6 +3407,8 @@ namespace Legion {
         }
         target->send_node(source, true /*recurse*/);
         rez.dispatch(source);
+        if (target->remove_base_valid_ref(REGION_TREE_REF))
+          delete target;
       }
       else
         Runtime::trigger_event(to_trigger);
@@ -3412,10 +3422,12 @@ namespace Legion {
       DerezCheck z(derez);
       RtUserEvent to_trigger;
       derez.deserialize(to_trigger);
-      Runtime::trigger_event(to_trigger);
       IndexPartition handle;
       derez.deserialize(handle);
-      IndexPartNode* node = runtime->get_node(handle);
+      RtEvent initialized;
+      IndexPartNode* node = runtime->get_node(handle, &initialized);
+      legion_assert(node != nullptr);
+      Runtime::trigger_event(to_trigger);
       node->unpack_valid_ref(derez);
     }
 

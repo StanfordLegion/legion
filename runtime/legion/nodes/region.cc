@@ -1495,6 +1495,14 @@ namespace Legion {
     void RegionNode::send_node(Serializer& rez, AddressSpaceID target)
     //--------------------------------------------------------------------------
     {
+      send_node(rez, target, false /*pack creation flag*/);
+    }
+
+    //--------------------------------------------------------------------------
+    void RegionNode::send_node(
+        Serializer& rez, AddressSpaceID target, bool pack_creation_flag)
+    //--------------------------------------------------------------------------
+    {
       // Check to see if we have it in our creation set in which
       // case we are done otherwise keep going up
       bool continue_up = false;
@@ -1505,6 +1513,11 @@ namespace Legion {
           continue_up = true;
           update_remote_instances(target);
         }
+      }
+      if (pack_creation_flag)
+      {
+        legion_assert(parent == nullptr);
+        rez.serialize(continue_up);
       }
       if (continue_up)
       {
@@ -1768,7 +1781,14 @@ namespace Legion {
       derez.deserialize(wait_until);
       RtUserEvent ready;
       derez.deserialize(ready);
-      RegionNode* node = runtime->get_node(handle);
+      RegionNode* node =
+          runtime->get_node(handle, true /*need check*/, can_fail);
+      if (node == nullptr)
+      {
+        // Answer like a fallible request for a tag that we do not have
+        Runtime::trigger_event(ready);
+        return;
+      }
       node->process_semantic_request(tag, source, can_fail, wait_until, ready);
     }
 
@@ -1842,8 +1862,9 @@ namespace Legion {
         TopLevelRegionReturn rez;
         {
           RezCheck z(rez);
-          node->send_node(rez, source);
           rez.serialize(done_event);
+          rez.serialize(node->did);
+          node->send_node(rez, source, true /*pack creation flag*/);
         }
         rez.dispatch(source);
       }
@@ -1857,9 +1878,20 @@ namespace Legion {
     //--------------------------------------------------------------------------
     {
       DerezCheck z(derez);
-      RegionNode::handle_node_creation(derez, source);
       RtUserEvent done_event;
       derez.deserialize(done_event);
+      DistributedID did;
+      derez.deserialize(did);
+      bool create_node;
+      derez.deserialize(create_node);
+      if (create_node)
+        RegionNode::handle_node_creation(derez, source);
+      else
+      {
+        // The root is already on its way here, so wait until it has been
+        // registered before waking the lookups that requested it.
+        runtime->find_distributed_collectable(did);
+      }
       Runtime::trigger_event(done_event);
     }
 
@@ -1963,6 +1995,9 @@ namespace Legion {
       // tree so that we can have our reference removed once either is deleted
       PartitionTracker* tracker = new PartitionTracker(this);
       row_source->add_tracker(tracker);
+      // References on a logical node do not hold its ancestors, so this walk
+      // relies on callers keeping the row source valid and the root alive,
+      // which stops every ancestor partition's tracker from freeing it.
       RegionNode* root = parent;
       while (root->parent != nullptr) root = root->parent->parent;
       root->add_tracker(tracker);
@@ -2331,7 +2366,14 @@ namespace Legion {
       derez.deserialize(wait_until);
       RtUserEvent ready;
       derez.deserialize(ready);
-      PartitionNode* node = runtime->get_node(handle);
+      PartitionNode* node =
+          runtime->get_node(handle, true /*need check*/, can_fail);
+      if (node == nullptr)
+      {
+        // Answer like a fallible request for a tag that we do not have
+        Runtime::trigger_event(ready);
+        return;
+      }
       node->process_semantic_request(tag, source, can_fail, wait_until, ready);
     }
 

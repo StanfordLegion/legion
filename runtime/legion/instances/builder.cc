@@ -151,7 +151,7 @@ namespace Legion {
       if (precondition.exists() && !precondition.has_triggered())
         precondition.wait();
       ready = ApEvent(memory_manager->allocate_legion_instance(
-          realm_layout, requests, instance, unique_event));
+          *realm_layout, requests, instance, unique_event));
       allocated = instance.exists();
 #endif
       // If we couldn't make it then we are done
@@ -309,16 +309,28 @@ namespace Legion {
       {
         if (!region.exists())
           continue;
+        if (tree_id == 0)
+        {
+          tree_id = region.get_tree_id();
+          // Hold the root until the caller records the instance so that
+          // the root's notify_local finds it in release_tree_instances.
+          if (runtime->get_tree(tree_id, true /*can fail*/) == nullptr)
+          {
+            Warning warning;
+            warning << "Unable to create instance for region " << region
+                    << " because its region tree has been deleted.";
+            warning.raise();
+            return false;
+          }
+        }
         if (field_space_node == nullptr)
           field_space_node = runtime->get_node(region.get_field_space());
-        if (tree_id == 0)
-          tree_id = region.get_tree_id();
         // Check to make sure that all the field spaces have the same handle
         legion_assert(field_space_node->handle == region.get_field_space());
         legion_assert(tree_id == region.get_tree_id());
         IndexSpaceNode* node = runtime->get_node(
             region.get_index_space(), nullptr, true /*can fail*/);
-        if ((node == nullptr) || !node->try_add_live_reference())
+        if (node == nullptr)
         {
           Warning warning;
           warning << "Unable to create instance for region " << region
@@ -326,7 +338,7 @@ namespace Legion {
           warning.raise();
           return false;
         }
-        region_exprs.insert(runtime->get_node(region.get_index_space()));
+        region_exprs.insert(node);
       }
       instance_domain = (region_exprs.size() == 1) ?
                             *(region_exprs.begin()) :

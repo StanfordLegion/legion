@@ -499,11 +499,24 @@ namespace Legion {
           // instances are associated with as soon as we return
           // and we need to keep these instances alive beyond then
           std::vector<RtEvent> preconditions;
+          // Several fields can have been returned in the same instance,
+          // which is always the case if the fields are grouped, and an
+          // instance can only be escaped once, so remember what each
+          // instance has turned into for the other fields that have it
+          std::map<PhysicalInstance, PhysicalInstance> escaped_instances;
           for (std::pair<const FieldID, PhysicalInstance>& instance :
                returned_instances)
           {
             if (!instance.second.exists())
               continue;
+            std::map<PhysicalInstance, PhysicalInstance>::const_iterator
+                finder = escaped_instances.find(instance.second);
+            if (finder != escaped_instances.end())
+            {
+              instance.second = finder->second;
+              continue;
+            }
+            const PhysicalInstance original = instance.second;
             // We don't care what the unique event is here because this
             // instance only needs to live until we redistrict it again
             // to the actual bounds
@@ -511,6 +524,7 @@ namespace Legion {
             const RtEvent ready = context->escape_task_local_instance(
                 instance.second, safe_effects, 1 /*count*/, &instance.second,
                 &unique_event);
+            escaped_instances[original] = instance.second;
             if (ready.exists())
               preconditions.push_back(ready);
           }

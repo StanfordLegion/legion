@@ -1554,7 +1554,10 @@ namespace Legion {
         if (finder != current_holders.end())
         {
           current_holders.erase(finder);
-          release_lock(to_trigger);
+          // Same as in unlock_mapper, other mapper calls can still be
+          // holding the lock in read-only mode
+          if (current_holders.empty())
+            release_lock(to_trigger);
         }
       }
       if (!to_trigger.empty())

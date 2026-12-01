@@ -8040,9 +8040,81 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
+    bool Runtime::acquire_node_reference(
+        DistributedCollectable* node, AutoLock& lookup)
+    //--------------------------------------------------------------------------
+    {
+      // A node leaves the lookup tables only in its destructor, so it stays
+      // allocated while we hold lookup and we can share a held reference.
+      if (node->check_add_base_gc_ref(LIVE_NODE_REF))
+        return true;
+      // Non-root logical nodes are local to this address space.
+      if (!node->is_registered())
+        return node->check_global_and_increment(LIVE_NODE_REF);
+
+      // The distributed registry protects the resource reference against
+      // concurrent unregistration. Drop the lookup lock before an acquire
+      // can wait for the downgrade owner.
+      DistributedCollectable* pin =
+          weak_find_distributed_collectable(node->did);
+      if (pin == nullptr)
+        return false;
+      legion_assert(pin == node);
+      lookup.release();
+      const bool acquired = pin->check_global_and_increment(LIVE_NODE_REF);
+      if (pin->remove_base_resource_ref(RUNTIME_REF))
+        delete pin;
+      if (acquired)
+        lookup.reacquire();
+      return acquired;
+    }
+
+    //--------------------------------------------------------------------------
+    template<typename NODE>
+    NODE* Runtime::retain_lookup_result(
+        NODE* node, AutoLock& lookup, bool can_fail,
+        RtEvent* initialized /*=nullptr*/)
+    //--------------------------------------------------------------------------
+    {
+      if (can_fail)
+      {
+        if (!acquire_node_reference(node, lookup))
+          return nullptr;
+        ImplicitReferenceTracker::record_live_node(node);
+      }
+      if (initialized != nullptr)
+        *initialized = node->initialized;
+      return node;
+    }
+
+    //--------------------------------------------------------------------------
+    template<typename NODE>
+    NODE* Runtime::wait_for_node_initialization(
+        NODE* node, RtEvent initialized, RtEvent* defer /*=nullptr*/)
+    //--------------------------------------------------------------------------
+    {
+      if (initialized.exists())
+      {
+        if (!initialized.has_triggered())
+        {
+          if (defer != nullptr)
+          {
+            *defer = initialized;
+            return node;
+          }
+          initialized.wait();
+        }
+        AutoLock l_lock(lookup_lock);
+        node->initialized = RtEvent::NO_RT_EVENT;
+      }
+      return node;
+    }
+
+    //--------------------------------------------------------------------------
     RegionNode* Runtime::create_node(
         LogicalRegion r, PartitionNode* parent, RtEvent initialized,
-        DistributedID did, Provenance* provenance, CollectiveMapping* mapping)
+        DistributedID did, Provenance* provenance, CollectiveMapping* mapping,
+        bool add_live_reference)
     //--------------------------------------------------------------------------
     {
       if (parent != nullptr)
@@ -8057,8 +8129,13 @@ namespace Legion {
         // Check to see if it already exists
         std::map<LogicalRegion, RegionNode*>::const_iterator finder =
             region_nodes.find(r);
+        if (add_live_reference && (finder == region_nodes.end()))
+          return nullptr;
         legion_assert(finder != region_nodes.end());
-        return finder->second;
+        RegionNode* node = finder->second;
+        if (add_live_reference && !acquire_node_reference(node, l_lock))
+          return nullptr;
+        return node;
       }
       RtEvent row_ready, col_ready;
       IndexSpaceNode* row_src = get_node(r.index_space, &row_ready);
@@ -8096,7 +8173,10 @@ namespace Legion {
           // It already exists, delete our copy and return
           // the one that has already been made
           delete result;
-          return it->second;
+          RegionNode* node = it->second;
+          if (add_live_reference && !acquire_node_reference(node, l_lock))
+            return nullptr;
+          return node;
         }
         // Now we can add it to the map
         region_nodes[r] = result;
@@ -8113,12 +8193,15 @@ namespace Legion {
             result->add_base_gc_ref(APPLICATION_REF);
         }
         result->record_registered();
+        if (add_live_reference)
+          result->add_base_gc_ref(LIVE_NODE_REF);
+        return result;
       }
-      return result;
     }
 
     //--------------------------------------------------------------------------
-    PartitionNode* Runtime::create_node(LogicalPartition p, RegionNode* parent)
+    PartitionNode* Runtime::create_node(
+        LogicalPartition p, RegionNode* parent, bool add_live_reference)
     //--------------------------------------------------------------------------
     {
       legion_assert(parent != nullptr);
@@ -8157,7 +8240,10 @@ namespace Legion {
           // It already exists, delete our copy and
           // return the one that has already been made
           delete result;
-          return it->second;
+          PartitionNode* node = it->second;
+          if (add_live_reference && !acquire_node_reference(node, l_lock))
+            return nullptr;
+          return node;
         }
         // Now we can put the node in the map
         part_nodes[p] = result;
@@ -8165,8 +8251,10 @@ namespace Legion {
         // or the index partition node has been destroyed
         result->add_base_gc_ref(REGION_TREE_REF);
         result->record_registered();
+        if (add_live_reference)
+          result->add_base_gc_ref(LIVE_NODE_REF);
+        return result;
       }
-      return result;
     }
 
     //--------------------------------------------------------------------------
@@ -8175,6 +8263,7 @@ namespace Legion {
         const bool can_fail /*=false*/, const bool first /*=true*/)
     //--------------------------------------------------------------------------
     {
+      legion_assert(!can_fail || (defer == nullptr));
       if (!space.exists())
       {
         Error error(LEGION_INTERFACE_EXCEPTION);
@@ -8189,26 +8278,14 @@ namespace Legion {
             index_nodes.find(space);
         if (finder != index_nodes.end())
         {
-          if (!finder->second->initialized.exists())
-            return finder->second;
-          if ((defer != nullptr) &&
-              !finder->second->initialized.has_triggered())
-          {
-            *defer = finder->second->initialized;
-            return finder->second;
-          }
-          wait_on = finder->second->initialized;
-          result = finder->second;
+          result =
+              retain_lookup_result(finder->second, l_lock, can_fail, &wait_on);
+          if (result == nullptr)
+            return nullptr;
         }
       }
       if (result != nullptr)
-      {
-        if (!wait_on.has_triggered())
-          wait_on.wait();
-        AutoLock l_lock(lookup_lock);
-        result->initialized = RtEvent::NO_RT_EVENT;
-        return result;
-      }
+        return wait_for_node_initialization(result, wait_on, defer);
       // Couldn't find it, so send a request to the owner node
       AddressSpaceID owner = IndexSpaceNode::get_owner_space(space);
       if (owner == address_space)
@@ -8238,7 +8315,7 @@ namespace Legion {
           else
           {
             pending_wait.wait();
-            return get_node(space, defer, false /*can fail*/, false /*first*/);
+            return get_node(space, defer, can_fail, false /*first*/);
           }
         }
         else if (can_fail)
@@ -8258,67 +8335,85 @@ namespace Legion {
         std::map<IndexSpace, IndexSpaceNode*>::const_iterator finder =
             index_nodes.find(space);
         if (finder != index_nodes.end())
-          return finder->second;
-        // Still doesn't exists, see if we sent a request already
-        std::map<IndexSpace, RtUserEvent>::const_iterator wait_finder =
-            index_space_requests.find(space);
-        if (wait_finder == index_space_requests.end())
         {
-          RtUserEvent done = Runtime::create_rt_user_event();
-          index_space_requests[space] = done;
-          IndexSpaceRequest rez;
-          rez.serialize(space);
-          rez.serialize(done);
-          rez.serialize(address_space);
-          rez.dispatch(owner);
-          wait_on = done;
+          result =
+              retain_lookup_result(finder->second, l_lock, can_fail, &wait_on);
+          if (result == nullptr)
+            return nullptr;
         }
         else
-          wait_on = wait_finder->second;
-      }
-      if (defer == nullptr)
-      {
-        // Wait on the event
-        wait_on.wait();
         {
-          AutoLock l_lock(lookup_lock);
-          std::map<IndexSpace, IndexSpaceNode*>::iterator finder =
-              index_nodes.find(space);
-          if (finder != index_nodes.end())
+          // Still doesn't exists, see if we sent a request already
+          std::map<IndexSpace, RtUserEvent>::const_iterator wait_finder =
+              index_space_requests.find(space);
+          if (wait_finder == index_space_requests.end())
           {
-            if (finder->second->initialized.exists())
-            {
-              if (finder->second->initialized.has_triggered())
-              {
-                finder->second->initialized = RtEvent::NO_RT_EVENT;
-                return finder->second;
-              }
-              else
-                wait_on = finder->second->initialized;
-            }
-            else
-              return finder->second;
+            RtUserEvent done = Runtime::create_rt_user_event();
+            index_space_requests[space] = done;
+            IndexSpaceRequest rez;
+            rez.serialize(space);
+            rez.serialize(done);
+            rez.serialize(address_space);
+            rez.dispatch(owner);
+            wait_on = done;
           }
-          else if (can_fail)
-            return nullptr;
           else
-            wait_on = RtEvent::NO_RT_EVENT;
+            wait_on = wait_finder->second;
         }
-        if (!wait_on.exists())
-        {
-          Fatal fatal;
-          fatal << "Unable to find entry for index space " << space
-                << ". This is definitely a runtime bug.";
-          fatal.raise();
-        }
-        wait_on.wait();
-        return get_node(space, nullptr, can_fail, false /*first*/);
       }
-      else
+      if (result != nullptr)
+        return wait_for_node_initialization(result, wait_on, defer);
+      if (defer != nullptr)
       {
         *defer = wait_on;
         return nullptr;
       }
+      wait_on.wait();
+      if (can_fail)
+      {
+        {
+          AutoLock l_lock(lookup_lock, false /*exclusive*/);
+          std::map<IndexSpace, IndexSpaceNode*>::const_iterator finder =
+              index_nodes.find(space);
+          if (finder != index_nodes.end())
+            result = retain_lookup_result(
+                finder->second, l_lock, can_fail, &wait_on);
+        }
+        if (result == nullptr)
+          return nullptr;
+        return wait_for_node_initialization(result, wait_on);
+      }
+      {
+        AutoLock l_lock(lookup_lock);
+        std::map<IndexSpace, IndexSpaceNode*>::iterator finder =
+            index_nodes.find(space);
+        if (finder != index_nodes.end())
+        {
+          if (finder->second->initialized.exists())
+          {
+            if (finder->second->initialized.has_triggered())
+            {
+              finder->second->initialized = RtEvent::NO_RT_EVENT;
+              return finder->second;
+            }
+            else
+              wait_on = finder->second->initialized;
+          }
+          else
+            return finder->second;
+        }
+        else
+          wait_on = RtEvent::NO_RT_EVENT;
+      }
+      if (!wait_on.exists())
+      {
+        Fatal fatal;
+        fatal << "Unable to find entry for index space " << space
+              << ". This is definitely a runtime bug.";
+        fatal.raise();
+      }
+      wait_on.wait();
+      return get_node(space, nullptr, false /*can fail*/, false /*first*/);
     }
 
     //--------------------------------------------------------------------------
@@ -8328,6 +8423,7 @@ namespace Legion {
         const bool local_only /* = false*/)
     //--------------------------------------------------------------------------
     {
+      legion_assert(!can_fail || (defer == nullptr));
       if (!part.exists())
       {
         Error error(LEGION_INTERFACE_EXCEPTION);
@@ -8342,26 +8438,14 @@ namespace Legion {
             index_parts.find(part);
         if (finder != index_parts.end())
         {
-          if (!finder->second->initialized.exists())
-            return finder->second;
-          if ((defer != nullptr) &&
-              !finder->second->initialized.has_triggered())
-          {
-            *defer = finder->second->initialized;
-            return finder->second;
-          }
-          wait_on = finder->second->initialized;
-          result = finder->second;
+          result =
+              retain_lookup_result(finder->second, l_lock, can_fail, &wait_on);
+          if (result == nullptr)
+            return nullptr;
         }
       }
       if (result != nullptr)
-      {
-        if (!wait_on.has_triggered())
-          wait_on.wait();
-        AutoLock l_lock(lookup_lock);
-        result->initialized = RtEvent::NO_RT_EVENT;
-        return result;
-      }
+        return wait_for_node_initialization(result, wait_on, defer);
       // Couldn't find it, so send a request to the owner node
       AddressSpace owner = IndexPartNode::get_owner_space(part);
       // If we only want to do the test locally then return the result too
@@ -8392,7 +8476,7 @@ namespace Legion {
           else
           {
             pending_wait.wait();
-            return get_node(part, defer, false /*can fail*/, false /*first*/);
+            return get_node(part, defer, can_fail, false /*first*/);
           }
         }
         else if (can_fail)
@@ -8411,67 +8495,86 @@ namespace Legion {
         std::map<IndexPartition, IndexPartNode*>::const_iterator finder =
             index_parts.find(part);
         if (finder != index_parts.end())
-          return finder->second;
-        // See if we've already sent the request or not
-        std::map<IndexPartition, RtEvent>::const_iterator wait_finder =
-            index_part_requests.find(part);
-        if (wait_finder == index_part_requests.end())
         {
-          RtUserEvent done = Runtime::create_rt_user_event();
-          index_part_requests[part] = done;
-          IndexPartitionRequest rez;
-          rez.serialize(part);
-          rez.serialize(done);
-          rez.serialize(address_space);
-          rez.dispatch(owner);
-          wait_on = done;
+          result =
+              retain_lookup_result(finder->second, l_lock, can_fail, &wait_on);
+          if (result == nullptr)
+            return nullptr;
         }
         else
-          wait_on = wait_finder->second;
-      }
-      if (defer == nullptr)
-      {
-        // Wait for the event
-        wait_on.wait();
         {
-          AutoLock l_lock(lookup_lock);
-          std::map<IndexPartition, IndexPartNode*>::iterator finder =
-              index_parts.find(part);
-          if (finder != index_parts.end())
+          // See if we've already sent the request or not
+          std::map<IndexPartition, RtEvent>::const_iterator wait_finder =
+              index_part_requests.find(part);
+          if (wait_finder == index_part_requests.end())
           {
-            if (finder->second->initialized.exists())
-            {
-              if (finder->second->initialized.has_triggered())
-              {
-                finder->second->initialized = RtEvent::NO_RT_EVENT;
-                return finder->second;
-              }
-              else
-                wait_on = finder->second->initialized;
-            }
-            else
-              return finder->second;
+            RtUserEvent done = Runtime::create_rt_user_event();
+            index_part_requests[part] = done;
+            IndexPartitionRequest rez;
+            rez.serialize(part);
+            rez.serialize(done);
+            rez.serialize(address_space);
+            rez.dispatch(owner);
+            wait_on = done;
           }
-          else if (can_fail)
-            return nullptr;
           else
-            wait_on = RtEvent::NO_RT_EVENT;
+            wait_on = wait_finder->second;
         }
-        if (!wait_on.exists())
-        {
-          Fatal fatal;
-          fatal << "Unable to find entry for index partition " << part << ". "
-                << "This is definitely a runtime bug.";
-          fatal.raise();
-        }
-        wait_on.wait();
-        return get_node(part, nullptr, can_fail, false /*first*/);
       }
-      else
+      if (result != nullptr)
+        return wait_for_node_initialization(result, wait_on, defer);
+      if (defer != nullptr)
       {
         *defer = wait_on;
         return nullptr;
       }
+      wait_on.wait();
+      if (can_fail)
+      {
+        {
+          AutoLock l_lock(lookup_lock, false /*exclusive*/);
+          std::map<IndexPartition, IndexPartNode*>::const_iterator finder =
+              index_parts.find(part);
+          if (finder != index_parts.end())
+            result = retain_lookup_result(
+                finder->second, l_lock, can_fail, &wait_on);
+        }
+        if (result == nullptr)
+          return nullptr;
+        return wait_for_node_initialization(result, wait_on);
+      }
+      {
+        AutoLock l_lock(lookup_lock);
+        std::map<IndexPartition, IndexPartNode*>::iterator finder =
+            index_parts.find(part);
+        if (finder != index_parts.end())
+        {
+          if (finder->second->initialized.exists())
+          {
+            if (finder->second->initialized.has_triggered())
+            {
+              finder->second->initialized = RtEvent::NO_RT_EVENT;
+              return finder->second;
+            }
+            else
+              wait_on = finder->second->initialized;
+          }
+          else
+            return finder->second;
+        }
+        else
+          wait_on = RtEvent::NO_RT_EVENT;
+      }
+      if (!wait_on.exists())
+      {
+        // The owner replies without the node when the partition is missing
+        // or no longer valid, so report it like a missing local partition.
+        Error error(LEGION_INTERFACE_EXCEPTION);
+        error << "Unable to find entry for index partition " << part << ".";
+        error.raise();
+      }
+      wait_on.wait();
+      return get_node(part, nullptr, false /*can fail*/, false /*first*/);
     }
 
     //--------------------------------------------------------------------------
@@ -8480,6 +8583,7 @@ namespace Legion {
         bool first /*=true*/)
     //--------------------------------------------------------------------------
     {
+      legion_assert(!can_fail || (defer == nullptr));
       if (!space.exists())
       {
         Error error(LEGION_INTERFACE_EXCEPTION);
@@ -8494,26 +8598,14 @@ namespace Legion {
             field_nodes.find(space);
         if (finder != field_nodes.end())
         {
-          if (!finder->second->initialized.exists())
-            return finder->second;
-          if ((defer != nullptr) &&
-              !finder->second->initialized.has_triggered())
-          {
-            *defer = finder->second->initialized;
-            return finder->second;
-          }
-          wait_on = finder->second->initialized;
-          result = finder->second;
+          result =
+              retain_lookup_result(finder->second, l_lock, can_fail, &wait_on);
+          if (result == nullptr)
+            return nullptr;
         }
       }
       if (result != nullptr)
-      {
-        if (!wait_on.has_triggered())
-          wait_on.wait();
-        AutoLock l_lock(lookup_lock);
-        result->initialized = RtEvent::NO_RT_EVENT;
-        return result;
-      }
+        return wait_for_node_initialization(result, wait_on, defer);
       // Couldn't find it, so send a request to the owner node
       AddressSpaceID owner = FieldSpaceNode::get_owner_space(space);
       if (owner == address_space)
@@ -8562,67 +8654,85 @@ namespace Legion {
         std::map<FieldSpace, FieldSpaceNode*>::const_iterator finder =
             field_nodes.find(space);
         if (finder != field_nodes.end())
-          return finder->second;
-        // Now see if we've already sent a request
-        std::map<FieldSpace, RtEvent>::const_iterator wait_finder =
-            field_space_requests.find(space);
-        if (wait_finder == field_space_requests.end())
         {
-          RtUserEvent done = Runtime::create_rt_user_event();
-          field_space_requests[space] = done;
-          FieldSpaceRequest rez;
-          rez.serialize(space);
-          rez.serialize(done);
-          rez.serialize(address_space);
-          rez.dispatch(owner);
-          wait_on = done;
+          result =
+              retain_lookup_result(finder->second, l_lock, can_fail, &wait_on);
+          if (result == nullptr)
+            return nullptr;
         }
         else
-          wait_on = wait_finder->second;
+        {
+          // Now see if we've already sent a request
+          std::map<FieldSpace, RtEvent>::const_iterator wait_finder =
+              field_space_requests.find(space);
+          if (wait_finder == field_space_requests.end())
+          {
+            RtUserEvent done = Runtime::create_rt_user_event();
+            field_space_requests[space] = done;
+            FieldSpaceRequest rez;
+            rez.serialize(space);
+            rez.serialize(done);
+            rez.serialize(address_space);
+            rez.dispatch(owner);
+            wait_on = done;
+          }
+          else
+            wait_on = wait_finder->second;
+        }
       }
-      if (defer == nullptr)
+      if (result != nullptr)
+        return wait_for_node_initialization(result, wait_on, defer);
+      if (defer != nullptr)
       {
-        // Wait for the event to be ready
-        wait_on.wait();
+        *defer = wait_on;
+        return nullptr;
+      }
+      wait_on.wait();
+      if (can_fail)
+      {
         {
           AutoLock l_lock(lookup_lock, false /*exclusive*/);
           std::map<FieldSpace, FieldSpaceNode*>::const_iterator finder =
               field_nodes.find(space);
           if (finder != field_nodes.end())
+            result = retain_lookup_result(
+                finder->second, l_lock, can_fail, &wait_on);
+        }
+        if (result == nullptr)
+          return nullptr;
+        return wait_for_node_initialization(result, wait_on);
+      }
+      {
+        AutoLock l_lock(lookup_lock, false /*exclusive*/);
+        std::map<FieldSpace, FieldSpaceNode*>::const_iterator finder =
+            field_nodes.find(space);
+        if (finder != field_nodes.end())
+        {
+          if (finder->second->initialized.exists())
           {
-            if (finder->second->initialized.exists())
+            if (finder->second->initialized.has_triggered())
             {
-              if (finder->second->initialized.has_triggered())
-              {
-                finder->second->initialized = RtEvent::NO_RT_EVENT;
-                return finder->second;
-              }
-              else
-                wait_on = finder->second->initialized;
+              finder->second->initialized = RtEvent::NO_RT_EVENT;
+              return finder->second;
             }
             else
-              return finder->second;
+              wait_on = finder->second->initialized;
           }
-          else if (can_fail)
-            return nullptr;
           else
-            wait_on = RtEvent::NO_RT_EVENT;
+            return finder->second;
         }
-        if (!wait_on.exists())
-        {
-          Fatal fatal;
-          fatal << "Unable to find entry for field space " << space << ". "
-                << "This is definitely a runtime bug.";
-          fatal.raise();
-        }
-        wait_on.wait();
-        return get_node(space, nullptr, can_fail, false /*first*/);
+        else
+          wait_on = RtEvent::NO_RT_EVENT;
       }
-      else
+      if (!wait_on.exists())
       {
-        *defer = wait_on;
-        return nullptr;
+        Fatal fatal;
+        fatal << "Unable to find entry for field space " << space << ". "
+              << "This is definitely a runtime bug.";
+        fatal.raise();
       }
+      wait_on.wait();
+      return get_node(space, nullptr, false /*can fail*/, false /*first*/);
     }
 
     //--------------------------------------------------------------------------
@@ -8637,94 +8747,81 @@ namespace Legion {
         error << "Invalid request for LogicalRegion NO_REGION.";
         error.raise();
       }
-      // Check to see if the node already exists
       RtEvent wait_on;
       RegionNode* result = nullptr;
-      bool has_top_level_region = false;
+      bool has_top_level_region = !need_check;
       {
         AutoLock l_lock(lookup_lock, false /*exclusive*/);
         std::map<LogicalRegion, RegionNode*>::const_iterator finder =
             region_nodes.find(handle);
         if (finder != region_nodes.end())
         {
-          if (!finder->second->initialized.exists())
-            return finder->second;
-          wait_on = finder->second->initialized;
-          result = finder->second;
+          result =
+              retain_lookup_result(finder->second, l_lock, can_fail, &wait_on);
+          if (result == nullptr)
+            return nullptr;
         }
-        // Check to see if we have the top level region
         else if (need_check)
-          has_top_level_region =
-              (tree_nodes.find(handle.get_tree_id()) != tree_nodes.end());
-        else
-          has_top_level_region = true;
+        {
+          std::map<RegionTreeID, RegionNode*>::const_iterator root =
+              tree_nodes.find(handle.get_tree_id());
+          has_top_level_region = (root != tree_nodes.end());
+          // Hold the root during construction without waiting on its
+          // initialization here.
+          if (can_fail && has_top_level_region &&
+              (retain_lookup_result(root->second, l_lock, true /*can fail*/) ==
+               nullptr))
+            return nullptr;
+        }
       }
       if (result != nullptr)
-      {
-        if (!wait_on.has_triggered())
-          wait_on.wait();
-        AutoLock l_lock(lookup_lock);
-        result->initialized = RtEvent::NO_RT_EVENT;
-        return result;
-      }
-      // If we don't have the top-level region, we need to request it before
-      // we go crawling up the tree so we know where to stop
+        return wait_for_node_initialization(result, wait_on);
+
+      // A caller that cannot fail guarantees that everything above handle
+      // stays live, so the lookups below only take references when it can.
       if (!has_top_level_region)
       {
-        RegionNode* root = get_tree(handle.get_tree_id(), true /*can fail*/);
+        RegionNode* root = get_tree(handle.get_tree_id(), can_fail);
         if (root == nullptr)
-        {
-          if (can_fail)
-            return nullptr;
-          Error error(LEGION_INTERFACE_EXCEPTION);
-          error << "Unable to find logical region " << handle << ".";
-          error.raise();
-        }
-        else if (root->handle == handle)
+          return nullptr;
+        if (root->handle == handle)
           return root;
       }
-      // Otherwise it hasn't been made yet, so make it
+
       IndexSpaceNode* index_node =
-          get_node(handle.index_space, nullptr, true /*can fail*/);
+          get_node(handle.index_space, nullptr, can_fail);
       if (index_node == nullptr)
-      {
-        if (can_fail)
-          return nullptr;
-        Error error(LEGION_INTERFACE_EXCEPTION);
-        error << "Unable to find logical region " << handle << ".";
-        error.raise();
-      }
+        return nullptr;
       if (index_node->parent != nullptr)
       {
-        legion_assert(index_node->parent != nullptr);
         LogicalPartition parent_handle(
             handle.tree_did, index_node->parent->handle, handle.field_space);
-        // Note this request can recursively build more nodes, but we
-        // are guaranteed that the top level node exists
-        PartitionNode* parent = get_node(parent_handle, false /*need check*/);
-        // Now make our node and then return it
-        result = create_node(handle, parent, RtEvent::NO_RT_EVENT, 0 /*did*/);
+        PartitionNode* parent =
+            get_node(parent_handle, false /*need check*/, can_fail);
+        if (parent == nullptr)
+          return nullptr;
+        result = create_node(
+            handle, parent, RtEvent::NO_RT_EVENT, 0 /*did*/,
+            nullptr /*provenance*/, nullptr /*mapping*/, can_fail);
       }
       else
       {
-        // This better be a root node, if it's not then something requested
-        // that we construct a logical reigon node after the parent partition
-        // was destroyed which is very bad
+        // Only a root can have no parent. Recheck the region table in
+        // case the root was published after our first lookup.
         legion_assert(index_node->depth == 0);
-        // Even though this is a root node, we'll discover it's already made
-        result = create_node(handle, nullptr, RtEvent::NO_RT_EVENT, 0 /*did*/);
+        result = create_node(
+            handle, nullptr /*parent*/, RtEvent::NO_RT_EVENT, 0 /*did*/,
+            nullptr /*provenance*/, nullptr /*mapping*/, can_fail);
       }
+      if (result == nullptr)
+        return nullptr;
+      if (can_fail)
+        ImplicitReferenceTracker::record_live_node(result);
       {
         AutoLock l_lock(lookup_lock, false /*exclusive*/);
-        if (!result->initialized.exists())
-          return result;
         wait_on = result->initialized;
       }
-      if (!wait_on.has_triggered())
-        wait_on.wait();
-      AutoLock l_lock(lookup_lock);
-      result->initialized = RtEvent::NO_RT_EVENT;
-      return result;
+      return wait_for_node_initialization(result, wait_on);
     }
 
     //--------------------------------------------------------------------------
@@ -8741,69 +8838,66 @@ namespace Legion {
       }
       RtEvent wait_on;
       PartitionNode* result = nullptr;
-      // Check to see if the node already exists
       {
         AutoLock l_lock(lookup_lock, false /*exclusive*/);
-        std::map<LogicalPartition, PartitionNode*>::const_iterator it =
+        std::map<LogicalPartition, PartitionNode*>::const_iterator finder =
             part_nodes.find(handle);
-        if (it != part_nodes.end())
+        if (finder != part_nodes.end())
         {
-          if (it->second->initialized.exists())
-          {
-            wait_on = it->second->initialized;
-            result = it->second;
-          }
-          else
-            return it->second;
+          result =
+              retain_lookup_result(finder->second, l_lock, can_fail, &wait_on);
+          if (result == nullptr)
+            return nullptr;
         }
       }
       if (result != nullptr)
-      {
-        if (!wait_on.has_triggered())
-          wait_on.wait();
-        AutoLock l_lock(lookup_lock);
-        result->initialized = RtEvent::NO_RT_EVENT;
-        return result;
-      }
-      // Otherwise it hasn't been made yet so make it
+        return wait_for_node_initialization(result, wait_on);
+
+      // A caller that cannot fail guarantees that everything above handle
+      // stays live, so the lookups below only take references when it can.
       IndexPartNode* index_node =
-          get_node(handle.index_partition, nullptr, true /*can fail*/);
+          get_node(handle.index_partition, nullptr, can_fail);
       if (index_node == nullptr)
-      {
-        if (can_fail)
-          return nullptr;
-        Error error(LEGION_INTERFACE_EXCEPTION);
-        error << "Unable to find logical partition " << handle << ".";
-        error.raise();
-      }
+        return nullptr;
       legion_assert(index_node->parent != nullptr);
       LogicalRegion parent_handle(
           handle.tree_did, index_node->parent->handle, handle.field_space);
-      // Note this request can recursively build more nodes, but we
-      // are guaranteed that the top level node exists
-      RegionNode* parent =
-          get_node(parent_handle, need_check, true /*can fail*/);
+      RegionNode* parent = get_node(parent_handle, need_check, can_fail);
       if (parent == nullptr)
+        return nullptr;
+
+      if (can_fail)
       {
-        if (can_fail)
+        if (need_check)
+        {
+          // The root participates in the new partition's deletion tracker.
+          AutoLock l_lock(lookup_lock, false /*exclusive*/);
+          std::map<RegionTreeID, RegionNode*>::const_iterator root =
+              tree_nodes.find(handle.get_tree_id());
+          if ((root == tree_nodes.end()) ||
+              (retain_lookup_result(root->second, l_lock, true /*can fail*/) ==
+               nullptr))
+            return nullptr;
+        }
+
+        // Keep notify_invalid from racing with tracker registration.
+        if (!index_node->check_valid_and_increment(META_TASK_REF))
           return nullptr;
-        Error error(LEGION_INTERFACE_EXCEPTION);
-        error << "Unable to find logical partition " << handle << ".";
-        error.raise();
+        result = create_node(handle, parent, true /*add live reference*/);
+        if (index_node->remove_base_valid_ref(META_TASK_REF))
+          delete index_node;
+        if (result == nullptr)
+          return nullptr;
       }
-      // Now create our node and return it
-      result = create_node(handle, parent);
+      else
+        result = create_node(handle, parent);
+      if (can_fail)
+        ImplicitReferenceTracker::record_live_node(result);
       {
         AutoLock l_lock(lookup_lock, false /*exclusive*/);
-        if (!result->initialized.exists())
-          return result;
         wait_on = result->initialized;
       }
-      if (!wait_on.has_triggered())
-        wait_on.wait();
-      AutoLock l_lock(lookup_lock);
-      result->initialized = RtEvent::NO_RT_EVENT;
-      return result;
+      return wait_for_node_initialization(result, wait_on);
     }
 
     //--------------------------------------------------------------------------
@@ -8827,19 +8921,14 @@ namespace Legion {
             tree_nodes.find(tid);
         if (finder != tree_nodes.end())
         {
-          if (!finder->second->initialized.exists())
-            return finder->second;
-          wait_on = finder->second->initialized;
-          result = finder->second;
+          result =
+              retain_lookup_result(finder->second, l_lock, can_fail, &wait_on);
+          if (result == nullptr)
+            return nullptr;
         }
       }
       if (result != nullptr)
-      {
-        wait_on.wait();
-        AutoLock l_lock(lookup_lock);
-        result->initialized = RtEvent::NO_RT_EVENT;
-        return result;
-      }
+        return wait_for_node_initialization(result, wait_on);
       // Couldn't find it, so send a request to the owner node
       AddressSpaceID owner = RegionTreeNode::get_owner_space(tid);
       if (owner == runtime->address_space)
@@ -8880,29 +8969,44 @@ namespace Legion {
         std::map<RegionTreeID, RegionNode*>::const_iterator finder =
             tree_nodes.find(tid);
         if (finder != tree_nodes.end())
-          return finder->second;
-        // Now see if we've already send a request
-        std::map<RegionTreeID, RtEvent>::const_iterator req_finder =
-            region_tree_requests.find(tid);
-        if (req_finder == region_tree_requests.end())
         {
-          RtUserEvent done = Runtime::create_rt_user_event();
-          region_tree_requests[tid] = done;
-          TopLevelRegionRequest rez;
-          rez.serialize(tid);
-          rez.serialize(done);
-          rez.serialize(runtime->address_space);
-          rez.dispatch(owner);
-          wait_on = done;
+          result =
+              retain_lookup_result(finder->second, l_lock, can_fail, &wait_on);
+          if (result == nullptr)
+            return nullptr;
         }
         else
-          wait_on = req_finder->second;
+        {
+          // Now see if we've already send a request
+          std::map<RegionTreeID, RtEvent>::const_iterator req_finder =
+              region_tree_requests.find(tid);
+          if (req_finder == region_tree_requests.end())
+          {
+            RtUserEvent done = Runtime::create_rt_user_event();
+            region_tree_requests[tid] = done;
+            TopLevelRegionRequest rez;
+            rez.serialize(tid);
+            rez.serialize(done);
+            rez.serialize(runtime->address_space);
+            rez.dispatch(owner);
+            wait_on = done;
+          }
+          else
+            wait_on = req_finder->second;
+        }
       }
+      if (result != nullptr)
+        return wait_for_node_initialization(result, wait_on);
       wait_on.wait();
-      AutoLock l_lock(lookup_lock, false /*exclusive*/);
-      std::map<RegionTreeID, RegionNode*>::const_iterator finder =
-          tree_nodes.find(tid);
-      if (finder == tree_nodes.end())
+      {
+        AutoLock l_lock(lookup_lock, false /*exclusive*/);
+        std::map<RegionTreeID, RegionNode*>::const_iterator finder =
+            tree_nodes.find(tid);
+        if (finder != tree_nodes.end())
+          result =
+              retain_lookup_result(finder->second, l_lock, can_fail, &wait_on);
+      }
+      if (result == nullptr)
       {
         if (can_fail)
           return nullptr;
@@ -8913,7 +9017,7 @@ namespace Legion {
               << "are being created.";
         error.raise();
       }
-      return finder->second;
+      return wait_for_node_initialization(result, wait_on);
     }
 
     //--------------------------------------------------------------------------

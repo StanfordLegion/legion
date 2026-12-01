@@ -34,6 +34,15 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
+    /*static*/ inline void ImplicitReferenceTracker::record_live_node(
+        DistributedCollectable* node)
+    //--------------------------------------------------------------------------
+    {
+      legion_assert(implicit_reference_tracker != nullptr);
+      implicit_reference_tracker->live_nodes.emplace_back(node);
+    }
+
+    //--------------------------------------------------------------------------
     /*static*/ inline void ImplicitReferenceTracker::record_invalid_operation(
         IndexSpaceOperation* op)
     //--------------------------------------------------------------------------
@@ -414,6 +423,33 @@ namespace Legion {
 #ifdef LEGION_GC
       if (result)
         log_nested_ref<true>(GC_REF_KIND, did, local_space, source, cnt);
+#endif
+      return result;
+    }
+
+    //--------------------------------------------------------------------------
+    inline bool DistributedCollectable::check_add_base_gc_ref(
+        ReferenceSource source, int cnt /*=1*/)
+    //--------------------------------------------------------------------------
+    {
+      legion_assert(cnt > 0);
+#ifndef LEGION_DEBUG_GC
+      bool result = false;
+      int current = gc_references.load();
+      while (current > 0)
+      {
+        if (gc_references.compare_exchange_weak(current, current + cnt))
+        {
+          result = true;
+          break;
+        }
+      }
+#else
+      const bool result = check_add_base_gc_ref_internal(source, cnt);
+#endif
+#ifdef LEGION_GC
+      if (result)
+        log_base_ref<true>(GC_REF_KIND, did, local_space, source, cnt);
 #endif
       return result;
     }

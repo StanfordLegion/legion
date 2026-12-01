@@ -131,7 +131,7 @@ namespace Legion {
       RtEvent escape_range(
           unsigned index, size_t num_results, PhysicalInstance* results,
           LgEvent* unique_events, const Realm::InstanceLayoutGeneric** layouts,
-          UniqueID creator);
+          UniqueID creator, bool releasing = false);
       static unsigned floor_log2(uint64_t size);
     private:
       MemoryManager* const manager;
