@@ -28,12 +28,17 @@ namespace Legion {
     //--------------------------------------------------------------------------
     ShutdownManager::ShutdownManager(
         ShutdownPhase p, AddressSpaceID s, unsigned r, ShutdownManager* own,
-        uint64_t expected)
+        uint64_t expected, RtEvent prior)
       : phase(p), source(s), radix(r), owner(own), expected_messages(expected),
         needed_responses(0), total_sent(0), total_received(0),
         return_code(runtime->return_code), result(true)
     //--------------------------------------------------------------------------
-    { }
+    {
+      // The tasks of the earlier phases on every node must have returned
+      // before this phase finishes the shutdown or retries
+      if (prior.exists())
+        wait_for.insert(prior);
+    }
 
     //--------------------------------------------------------------------------
     ShutdownManager::~ShutdownManager(void)
@@ -123,6 +128,9 @@ namespace Legion {
         }
       }
 #endif
+      // Whoever acts on this phase next waits for this task as well: the
+      // manager it is running is only deleted once this task has returned
+      wait_for.insert(RtEvent(Processor::get_current_finish_event()));
       if (runtime->address_space != source)
       {
         legion_assert(owner != nullptr);
@@ -152,24 +160,22 @@ namespace Legion {
             runtime->prepare_runtime_shutdown();
           // Do the next phase
           runtime->initiate_runtime_shutdown(
-              source, (ShutdownPhase)(phase + 1), nullptr, total_sent);
+              source, (ShutdownPhase)(phase + 1), nullptr, total_sent,
+              Runtime::merge_events(wait_for));
         }
         else
         {
           log_shutdown.info("SHUTDOWN SUCCEEDED!");
-          std::vector<RtEvent> shutdown_events;
           Realm::ProfilingRequestSet empty_requests;
           const Processor utility_group = runtime->find_utility_group();
-          shutdown_events.emplace_back(RtEvent(utility_group.spawn(
-              LG_SHUTDOWN_TASK_ID, nullptr, 0, empty_requests)));
-          // One last really crazy precondition on shutdown, we actually need to
-          // make sure that this task itself is done executing before trying to
-          // shutdown so add our own completion event as a precondition
-          shutdown_events.emplace_back(
-              RtEvent(Processor::get_current_finish_event()));
-          // Then tell Realm to shutdown when they are all done
+          // The shutdown task starts once every phase's task on every node
+          // has returned, so no shutdown manager is live when it runs
+          const RtEvent shutdown_task(utility_group.spawn(
+              LG_SHUTDOWN_TASK_ID, nullptr, 0, empty_requests,
+              Runtime::merge_events(wait_for)));
+          // Then tell Realm to shutdown when it is done
           RealmRuntime realm = RealmRuntime::get_runtime();
-          realm.shutdown(Runtime::merge_events(shutdown_events), return_code);
+          realm.shutdown(shutdown_task, return_code);
         }
       }
       else
@@ -188,9 +194,9 @@ namespace Legion {
                               << " because total message count " << total_sent
                               << " does not equal the expected message count "
                               << expected_messages << "! Trying again...";
-        RtEvent precondition;
-        if (!wait_for.empty())
-          precondition = Runtime::merge_events(wait_for);
+        // The retry starts once this task and everything this phase waited
+        // for are done, so the managers of this attempt are deleted first
+        const RtEvent precondition = Runtime::merge_events(wait_for);
         // If we failed an even phase we go back to the one before it
         RetryShutdownArgs args(
             ((phase % 2) == 0) ? (ShutdownPhase)(phase - 1) : phase);
