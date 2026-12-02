@@ -783,8 +783,9 @@ namespace Legion {
         buffer_size(rhs.buffer_size), buffer(rhs.buffer), deferral_event(d)
     //--------------------------------------------------------------------------
     {
-      // Expression reference rolls over unless its new and we need a reference
-      expr->add_base_expression_reference(META_TASK_REF);
+      // The deferred task returns without removing its expression reference,
+      // so that reference rolls over to this one
+      legion_assert(expr == rhs.expr);
     }
 
     //--------------------------------------------------------------------------
