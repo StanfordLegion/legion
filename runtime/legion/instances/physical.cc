@@ -65,13 +65,15 @@ namespace Legion {
             (k == UNBOUND_INSTANCE_KIND) ? Runtime::create_rt_user_event() :
                                            RtUserEvent::NO_RT_USER_EVENT),
         kind(k), producer_event(p_event), gc_state(init), pending_changes(0),
-        collection_decided(false), failed_collection_count(0),
-        min_gc_priority(priority), eager_after_first_use(false),
-        region_tree_released(false), added_gc_events(0), valid_references(0),
-        sent_valid_references(0), received_valid_references(0),
-        total_sent_valid_references(0), total_received_valid_references(0),
-        collect_lamport_clock(0), pending_collect_lamport_clock(0),
-        bump_collect_lamport_clock(false), padded_reservations(nullptr)
+        collection_decided(false), collection_inconclusive(false),
+        collection_eager_only(false), collection_escaped(false),
+        failed_collection_count(0), min_gc_priority(priority),
+        eager_after_first_use(false), region_tree_released(false),
+        added_gc_events(0), valid_references(0), sent_valid_references(0),
+        received_valid_references(0), total_sent_valid_references(0),
+        total_received_valid_references(0), collect_lamport_clock(0),
+        pending_collect_lamport_clock(0), bump_collect_lamport_clock(false),
+        padded_reservations(nullptr)
     //--------------------------------------------------------------------------
     {
       // If the manager was initialized with a valid Realm instance,
@@ -988,11 +990,15 @@ namespace Legion {
       {
         gc_state = COLLECTABLE_GC_STATE;
         // If this instance is set to eager collection priority
-        // then we try to do that now
+        // then we try to do that now. On a node that is not the owner
+        // this is only what the mappers on that node asked for, or what
+        // the owner told it last if they did not ask for anything, so we
+        // say that eager priority is all we are asking this for and the
+        // owner checks that the instance has it, see collect
         if (min_gc_priority == LEGION_GC_EAGER_PRIORITY)
         {
           RtEvent dummy_ready;
-          collect(dummy_ready, nullptr, &i_lock);
+          collect(dummy_ready, nullptr, &i_lock, true /*eager*/);
         }
       }
       return remove_base_gc_ref(INTERNAL_VALID_REF);
@@ -1245,12 +1251,16 @@ namespace Legion {
       derez.deserialize(hole);
       RtUserEvent done;
       derez.deserialize(done);
+      bool eager;
+      derez.deserialize<bool>(eager);
 
       PhysicalManager* manager = static_cast<PhysicalManager*>(
           runtime->find_distributed_collectable(did));
       RtEvent ready;
       PhysicalInstance hole_instance = PhysicalInstance::NO_INST;
-      if (manager->collect(ready, (hole == nullptr) ? nullptr : &hole_instance))
+      if (manager->collect(
+              ready, (hole == nullptr) ? nullptr : &hole_instance,
+              nullptr /*lock*/, eager))
       {
         GarbageCollectionResponse rez;
         {
@@ -1544,17 +1554,16 @@ namespace Legion {
               // pack-back both stamped below the round snapshot), so
               // neither the counts nor the clock can protect it. Failing
               // the round makes the retry fan out over the full set of
-              // instances including this one.
+              // instances including this one, see collect for the retry.
               // None of that can happen once the region tree of the
               // instance is gone: there are no equivalence sets or output
               // regions left that could send the new instance a valid
               // reference, and it cannot acquire one on its own because
               // it starts out pending and has to ask us. So there is
-              // nothing to protect against and the round can go ahead,
-              // which matters because nobody would retry it for an
-              // instance that has no users left.
+              // nothing to protect against and the round can go ahead
+              // without having to be run again.
               if (!region_tree_released)
-                failed_collection_count.fetch_add(1);
+                collection_escaped.store(true);
               rez.serialize(gc_state);
               break;
             }
@@ -1578,15 +1587,33 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
+    bool PhysicalManager::remove_pending_change(void)
+    //--------------------------------------------------------------------------
+    {
+      // No need for the lock, it is held by the caller
+      legion_assert(pending_changes > 0);
+      if (--pending_changes > 0)
+        return false;
+      // That was the last waiter of this round, so the round is over and
+      // whoever has been waiting for that can go ahead, see collect
+      if (collection_drained.exists())
+      {
+        Runtime::trigger_event(collection_drained);
+        collection_drained = RtUserEvent::NO_RT_USER_EVENT;
+      }
+      return true;
+    }
+
+    //--------------------------------------------------------------------------
     bool PhysicalManager::collect(
-        RtEvent& ready, PhysicalInstance* hole, AutoLock* i_lock)
+        RtEvent& ready, PhysicalInstance* hole, AutoLock* i_lock, bool eager)
     //--------------------------------------------------------------------------
     {
       legion_assert((hole == nullptr) || !hole->exists());
       if (i_lock == nullptr)
       {
         AutoLock i2_lock(inst_lock);
-        return collect(ready, hole, &i2_lock);
+        return collect(ready, hole, &i2_lock, eager);
       }
       // Do a quick to check to see if we can do a collection on the local node
       if (gc_state == VALID_GC_STATE)
@@ -1594,13 +1621,50 @@ namespace Legion {
       // If it's already collected then we're done
       if (gc_state == COLLECTED_GC_STATE)
         return true;
-      if (is_owner())
+      if (!is_owner())
+      {
+        // No longer need the lock here since we're just sending a message
+        i_lock->release();
+        // Send it to the owner to check
+        std::atomic<bool> result(false);
+        const RtUserEvent done = Runtime::create_rt_user_event();
+        GarbageCollectionRequest rez;
+        {
+          RezCheck z(rez);
+          rez.serialize(did);
+          rez.serialize(&result);
+          rez.serialize(&ready);
+          rez.serialize(hole);
+          rez.serialize(done);
+          rez.serialize<bool>(eager);
+          pack_global_ref(rez);
+        }
+        rez.dispatch(owner_space);
+        done.wait();
+        i_lock->reacquire();
+        return result.load();
+      }
+      // We are the owner and go through the below again if the round that
+      // we end up waiting for fails without that being an answer for us,
+      // see the end of the loop
+      bool again = false;
+      while (true)
       {
         // An instance with never-collect priority is not collected no
         // matter who asks for it, see also the check below for when the
         // priority is set while a collection is already in progress
         if (min_gc_priority == LEGION_GC_NEVER_PRIORITY)
           return false;
+        // Nor is it collected for the sake of eager priority unless that
+        // is what it has here on the owner, which is where the priority
+        // of an instance is decided. Any other node can ask without
+        // that being the case, see notify_invalid for what it goes by,
+        // and somebody can have taken eager priority away since we got
+        // here.
+        if (eager && (min_gc_priority != LEGION_GC_EAGER_PRIORITY))
+          return false;
+        // Whether the round that we wait for began before we got here
+        bool older_round = false;
         // Check to see if anyone is already performing a deletion
         // on this manager, if so then deduplicate. A new round may only
         // begin once every waiter of the previous round has drained
@@ -1612,7 +1676,10 @@ namespace Legion {
         {
           gc_state = PENDING_COLLECTED_GC_STATE;
           failed_collection_count.store(0);
+          collection_escaped.store(false);
           collection_decided = false;
+          collection_inconclusive = false;
+          collection_eager_only = eager;
           // Reset the round-local accumulators for remote count reports;
           // the primary counters are cumulative and are never touched by
           // rounds (TLA+ InstanceGC F2)
@@ -1698,6 +1765,15 @@ namespace Legion {
               (gc_state == COLLECTABLE_GC_STATE));
           // Should already have outstanding changes for this deletion
           legion_assert(pending_changes > 0);
+          // If we are not here for the sake of eager priority then the
+          // round no longer depends on it, see the decision below. If
+          // the round has already been decided then this comes too late
+          // for it, see there for what we do in that case.
+          if (!eager)
+            collection_eager_only = false;
+          // Once we have been through here, the round that we waited for
+          // then is over, so this one can only have begun after it
+          older_round = !again;
         }
         pending_changes++;
         const RtEvent wait_on = collection_ready;
@@ -1723,7 +1799,7 @@ namespace Legion {
               // restoration is needed: the primary counters were never
               // modified by the round (F2).
               collection_decided = true;
-              --pending_changes;
+              remove_pending_change();
               break;
             }
           case PENDING_COLLECTED_GC_STATE:
@@ -1740,14 +1816,45 @@ namespace Legion {
               // counters, F2) shows packed valid references
               // outstanding, or whether the clock shows a reference
               // packed after this round's snapshot.
-              if (collection_decided || (failed_collection_count.load() > 0) ||
+              // Two of those mean that somebody is using the instance or
+              // is about to: a node objected to the round because it
+              // holds a valid reference, or a packed valid reference is
+              // still on its way
+              const bool in_use =
+                  (failed_collection_count.load() > 0) ||
                   ((total_sent_valid_references + sent_valid_references) !=
                    (total_received_valid_references +
-                    received_valid_references)) ||
-                  (collect_lamport_clock > pending_collect_lamport_clock) ||
+                    received_valid_references));
+              // The others only mean that this round cannot be trusted: a
+              // node got its copy of the manager while the round was in
+              // flight so that nobody asked it, or the clock of a node is
+              // ahead of this round's snapshot, which it also is when
+              // references went between other nodes at some earlier time
+              const bool untrusted =
+                  collection_escaped.load() ||
+                  (collect_lamport_clock > pending_collect_lamport_clock);
+              if (collection_decided || in_use || untrusted ||
                   // or somebody set never-collect priority in the meantime
-                  (min_gc_priority == LEGION_GC_NEVER_PRIORITY))
+                  (min_gc_priority == LEGION_GC_NEVER_PRIORITY) ||
+                  // or took away the eager priority that is all that
+                  // this round has been asked for
+                  (collection_eager_only &&
+                   (min_gc_priority != LEGION_GC_EAGER_PRIORITY)))
               {
+                // Nobody asks again after a round that failed without
+                // anybody having been found using the instance, so its
+                // waiters run another one in that case, see below. That
+                // one asks the node with the new copy as well, and its
+                // snapshot is ahead of every clock that this round has
+                // seen. A round that failed only because eager priority
+                // was taken away is one of those: whoever asked for the
+                // sake of eager priority then stops at the top of the
+                // loop unless the instance has it again by then, but
+                // somebody who is here for another reason can still join
+                // after this decision and needs a round of its own.
+                if (!collection_decided)
+                  collection_inconclusive =
+                      !in_use && (min_gc_priority != LEGION_GC_NEVER_PRIORITY);
                 collection_decided = true;
                 // The clock is not restored: it stays monotonic so the
                 // next round's snapshot exceeds any reference that
@@ -1756,7 +1863,7 @@ namespace Legion {
                 // counters were never touched (F2).
                 // See if we're the last release, if not then we
                 // keep it in this state
-                if (--pending_changes == 0)
+                if (remove_pending_change())
                   gc_state = COLLECTABLE_GC_STATE;
               }
               else
@@ -1765,7 +1872,7 @@ namespace Legion {
                 // Drain our own pending change before the deletion
                 // releases the lock (F4); later wakers drain through
                 // the COLLECTED case below
-                --pending_changes;
+                remove_pending_change();
                 // Deletion success and we're the first ones to discover it
                 // Move to the deletion state and send the deletion messages
                 // to mark that we successfully performed the deletion
@@ -1844,7 +1951,7 @@ namespace Legion {
             {
               // Someone else already performed the deletion; drain our
               // pending change (F4)
-              --pending_changes;
+              remove_pending_change();
               // Save the event for when the collection is done
               ready = collection_ready;
               return true;
@@ -1852,29 +1959,39 @@ namespace Legion {
           default:
             std::abort();  // should not be in any other state
         }
-        return false;
-      }
-      else
-      {
-        // No longer need the lock here since we're just sending a message
-        i_lock->release();
-        // Send it to the owner to check
-        std::atomic<bool> result(false);
-        const RtUserEvent done = Runtime::create_rt_user_event();
-        GarbageCollectionRequest rez;
+        // The round has failed. That is our answer if it began after we
+        // got here: whatever made it fail was there after we were called.
+        // A round that began before we got here does not tell us that.
+        // What made it fail can be gone by now, and that can be the very
+        // reason why we are here: the last user of the instance on some
+        // node letting go after that node has already objected to the
+        // round, or after an acquire on this node has saved the instance
+        // from it. Nobody asks again after that, so if we took the result
+        // of such a round for our own then the instance would stay even
+        // though nobody is using it anymore. The same goes for a round
+        // that failed without anybody having been found using the
+        // instance, no matter when it began, see above.
+        if (!older_round && !collection_inconclusive)
+          return false;
+        // So go again, which needs that round to be over first, see above
+        // for why a new one cannot begin before. There is no need to
+        // wait for that if somebody is using the instance by now.
+        again = true;
+        if ((pending_changes > 0) && (gc_state != VALID_GC_STATE))
         {
-          RezCheck z(rez);
-          rez.serialize(did);
-          rez.serialize(&result);
-          rez.serialize(&ready);
-          rez.serialize(hole);
-          rez.serialize(done);
-          pack_global_ref(rez);
+          if (!collection_drained.exists())
+            collection_drained = Runtime::create_rt_user_event();
+          const RtEvent drained = collection_drained;
+          i_lock->release();
+          drained.wait();
+          i_lock->reacquire();
         }
-        rez.dispatch(owner_space);
-        done.wait();
-        i_lock->reacquire();
-        return result.load();
+        // Anything can have happened while we did not hold the lock,
+        // see the top of the loop for the priority
+        if (gc_state == VALID_GC_STATE)
+          return false;
+        if (gc_state == COLLECTED_GC_STATE)
+          return true;
       }
     }
 
@@ -2068,7 +2185,7 @@ namespace Legion {
           // are not in the chain of priority updates yet so those other
           // updates do not have to wait for the collection, see below
           // for when one of them changes the priority in the meantime.
-          if (collect(updated, nullptr, &i_lock))
+          if (collect(updated, nullptr, &i_lock, true /*eager*/))
           {
             // The instance has been deleted and we do not have the lock
             // anymore. There is nothing left to update: the deletion takes
@@ -2125,6 +2242,26 @@ namespace Legion {
         updated = done;
       }
       Runtime::trigger_event(done_event, updated);
+      if (eager_collect && updated.exists())
+      {
+        // We could not collect the instance above and have told the other
+        // nodes about eager priority instead. The last user on one of
+        // them can have let go before its node found out, in which case
+        // nobody has asked us for the collection. Now that they all know,
+        // any user that is still there is going to ask, so one more
+        // attempt covers the rest, the same as in
+        // MemoryManager::release_tree_instances. Somebody else can have
+        // changed the priority again in the meantime though.
+        legion_assert(is_owner() && broadcast_priority_update);
+        if (!updated.has_triggered())
+          updated.wait();
+        AutoLock i_lock(inst_lock);
+        if (min_gc_priority == LEGION_GC_EAGER_PRIORITY)
+        {
+          RtEvent collected;
+          collect(collected, nullptr, &i_lock, true /*eager*/);
+        }
+      }
       return done_event;
     }
 

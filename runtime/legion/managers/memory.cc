@@ -4529,8 +4529,8 @@ namespace Legion {
             {
               if (collected.exists())
                 collected_events.emplace_back(collected);
+              freed_size += manager->instance_footprint;
             }
-            freed_size += manager->instance_footprint;
             if (manager->remove_base_gc_ref(MEMORY_MANAGER_REF))
               delete manager;
           }

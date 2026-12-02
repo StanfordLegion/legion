@@ -187,9 +187,12 @@ namespace Legion {
           std::set<ApEvent>& gc_events, uint64_t& sent_valid,
           uint64_t& received_valid, LamportClock lamport_clock,
           LamportClock& collect_clock);
+      // 'eager' is for a caller that asks for nothing but the collection
+      // that eager priority calls for, which the owner node does not
+      // perform unless eager priority is what the instance has there
       bool collect(
           RtEvent& collected, PhysicalInstance* hole = nullptr,
-          AutoLock* i_lock = nullptr);
+          AutoLock* i_lock = nullptr, bool eager = false);
       void notify_remote_deletion(void);
       // Record the priority that an instance is being created with on
       // the owner node, the first mapper to set a priority replaces it
@@ -285,6 +288,10 @@ namespace Legion {
     protected:
       void pack_garbage_collection_state(
           Serializer& rez, AddressSpaceID target, bool need_lock);
+      // Take a collect() caller back out of pending_changes, must be
+      // called while holding the instance lock. Returns whether it was
+      // the last one, which means that the collection round is over.
+      bool remove_pending_change(void);
     public:
       static void create_remote_manager(
           DistributedID did, Memory mem, PhysicalInstance inst,
@@ -339,12 +346,31 @@ namespace Legion {
       // returns gc_state to COLLECTABLE, and no new round may begin
       // until it reaches zero (TLA+ InstanceGC F4: otherwise a stranded
       // waiter can decide a later, half-collected round).
-      unsigned pending_changes;
+      unsigned pending_changes = 0;
       // Whether the current collection round's decision has been made
       // (decide-once, F4): later wakers only drain pending_changes
-      bool collection_decided;
-      std::atomic<unsigned> failed_collection_count;
+      bool collection_decided = false;
+      // Whether the current collection round has failed without anybody
+      // having been found using the instance, in which case its result
+      // says nothing and the waiters of the round run another one. Set
+      // together with collection_decided.
+      bool collection_inconclusive = false;
+      // Whether everybody who has asked for the current collection round
+      // so far has done so only for the sake of eager priority, in which
+      // case the round fails if the instance no longer has eager priority
+      // by the time that the round is decided, see collect
+      bool collection_eager_only = false;
+      // Whether a copy of this manager was sent to a node while the
+      // current collection round was in flight, so that the round did
+      // not ask that node, see pack_garbage_collection_state
+      std::atomic<bool> collection_escaped = false;
+      std::atomic<unsigned> failed_collection_count = 0;
       RtEvent collection_ready;
+      // For the collect() callers that have to go again after a failed
+      // round, which they can only do once all of its waiters have
+      // drained: triggered when pending_changes goes back to zero, see
+      // remove_pending_change
+      RtUserEvent collection_drained;
       // Garbage collection priorities
       GCPriority min_gc_priority;
       RtEvent priority_update_done;
@@ -353,11 +379,11 @@ namespace Legion {
       // that is still waiting to take effect until the instance is used
       // for the first time, only on the owner node and protected by the
       // instance lock
-      bool eager_after_first_use;
+      bool eager_after_first_use = false;
       // Whether the region tree of this instance has been deleted, see
       // release_region_tree. Protected by the instance lock, and known
       // on every node that has this manager.
-      bool region_tree_released;
+      bool region_tree_released = false;
     protected:
       // Events for application users of this instance that must trigger
       // before we could possibly do a deferred deletion
