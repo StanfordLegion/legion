@@ -52,6 +52,9 @@ fi
 # required for machine_config test to pin NUMA memory
 ulimit -l $(( 1024 * 1024 )) # KB
 
+# disable core dumps unless explicitly requested
+ulimit -c "${CORE_DUMP_LIMIT:-0}" || true
+
 # get backtraces if necessary
 export REALM_BACKTRACE=1
 
