@@ -329,6 +329,9 @@ before_script:
         echo "$UCX_SHA256  $DEP_CACHE/ucx-$UCX_VERSION.tar.gz" | shasum -a 256 -c
       fi
       tar --strip-components=1 -zxf $DEP_CACHE/ucx-$UCX_VERSION.tar.gz
+      # Fix unchecked sbrk() failure in UCX memory registration hook:
+      # https://github.com/openucx/ucx/pull/12519
+      patch -p1 --forward --batch -i ${CI_PROJECT_DIR}/.gitlab/ucx_check_sbrk.diff
       export UCX_ROOT=$PWD/install
       export ucx_ROOT=$UCX_ROOT
       if [[ -n "$CUDA" ]]; then
