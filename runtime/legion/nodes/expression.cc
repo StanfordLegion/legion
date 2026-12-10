@@ -53,7 +53,7 @@ namespace Legion {
     //--------------------------------------------------------------------------
     {
       legion_assert(derived_operations.empty());
-      legion_assert(retired_canonical.load() == nullptr);
+      legion_assert(retired_canonicals.load() == nullptr);
       if (sparsity_map_kd_tree != nullptr)
         delete sparsity_map_kd_tree;
     }
@@ -163,7 +163,7 @@ namespace Legion {
           if (remaining > 0)
             return;
           // We were the last one out so reclaim any retired canonical
-          // expression. Note that we cannot key off our own 'expr' here
+          // expressions. Note that we cannot key off our own 'expr' here
           // since we might not have been the one that replaced it. We also
           // have to test the semaphore again after reading it: a thread
           // that entered after our decrement can have loaded a canonical
@@ -171,12 +171,27 @@ namespace Legion {
           // is not safe to reclaim out from underneath them. Any thread we
           // see here is going to make this same test on its way out, so
           // whoever ends up being last will do the reclamation.
-          IndexSpaceExpression* stale = owner->retired_canonical.load();
-          if ((stale != nullptr) && (owner->canonical_semaphore.load() == 0) &&
-              owner->retired_canonical.compare_exchange_strong(
-                  stale, nullptr) &&
-              stale->remove_canonical_reference(owner->get_distributed_id()))
+          RetiredCanonical* stale = owner->retired_canonicals.load();
+          if ((stale == nullptr) || (owner->canonical_semaphore.load() > 0) ||
+              !owner->retired_canonicals.compare_exchange_strong(
+                  stale, nullptr))
+            return;
+          const DistributedID did = owner->get_distributed_id();
+          while (stale != nullptr)
+          {
+            RetiredCanonical* const next = stale->next;
+            if (stale->expr->remove_canonical_reference(did))
+              delete stale->expr;
             delete stale;
+            stale = next;
+          }
+        }
+        void retire(IndexSpaceExpression* prev)
+        {
+          // Linking after publishing is safe: nobody walks the list until
+          // the semaphore drains and we are still counted in it
+          RetiredCanonical* const retired = new RetiredCanonical{prev, nullptr};
+          retired->next = owner->retired_canonicals.exchange(retired);
         }
       public:
         IndexSpaceExpression* const owner;
@@ -190,7 +205,7 @@ namespace Legion {
       // canonical expression outstanding, since this is a sticky state and
       // nobody would ever come back to reclaim it otherwise
       IndexSpaceExpression* expr = canonical.load();
-      if ((expr == this) && (retired_canonical.load() == nullptr))
+      if ((expr == this) && (retired_canonicals.load() == nullptr))
         return expr;
       AutoCanonical canon(this);
       // Discard the peek above and take the value the semaphore protects
@@ -217,7 +232,7 @@ namespace Legion {
         // holding a pointer that they loaded out of 'canonical'
         IndexSpaceExpression* prev = canonical.exchange(expr);
         if ((prev != nullptr) && (prev != expr))
-          legion_no_skip_assert(retired_canonical.exchange(prev) == nullptr);
+          canon.retire(prev);
         return expr;
       }
       // If the canonical expression is not ourself, then the region tree
@@ -236,7 +251,7 @@ namespace Legion {
         // until the last thread out of here can prove that nobody is still
         // holding a pointer that they loaded out of 'canonical'
         if (prev != nullptr)
-          legion_no_skip_assert(retired_canonical.exchange(prev) == nullptr);
+          canon.retire(prev);
       }
       else
         // Someone else stored this same result before we did and they are
