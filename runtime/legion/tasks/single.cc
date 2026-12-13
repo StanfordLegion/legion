@@ -381,17 +381,14 @@ namespace Legion {
         no_access_regions[idx] = IS_NO_ACCESS(regions[idx]);
         region_preconditions[idx] = ApEvent::NO_AP_EVENT;
       }
-      // Non-leaf contexts publish their termination after the body returns.
-      // Register it before marking this operation mapped and executed, as
-      // the normal mapping path does, so post_end_task can trigger it.
-      // That path also completes mapping after the children have mapped.
-      if (!variant->is_leaf())
-      {
-        legion_assert(!single_task_termination.exists());
-        single_task_termination = Runtime::create_ap_user_event(nullptr);
-        record_completion_effect(single_task_termination);
-      }
-      else
+      // Register the termination before marking this operation mapped and
+      // executed, as the normal mapping path does. Leaf variants chain it to
+      // their Realm task at launch; other contexts trigger it in post_end_task.
+      legion_assert(!single_task_termination.exists());
+      single_task_termination = Runtime::create_ap_user_event(nullptr);
+      record_completion_effect(single_task_termination);
+      // Non-leaf contexts complete mapping after their children have mapped
+      if (variant->is_leaf())
         complete_mapping();
       // Now we can launch this task right inline in this thread
       launch_task(true /*inline*/);
@@ -3389,7 +3386,7 @@ namespace Legion {
       // condition with us getting pre-empted and the task running to completion
       // before we get a chance to trigger the event
       ApUserEvent chain_task_termination;
-      if (variant->is_leaf() && !inline_task)
+      if (variant->is_leaf())
       {
         legion_assert(single_task_termination.exists());
         chain_task_termination = single_task_termination;

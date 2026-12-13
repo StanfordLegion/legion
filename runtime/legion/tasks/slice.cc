@@ -660,7 +660,7 @@ namespace Legion {
               }
               else
                 reduction_instance = FutureInstance::create_local(
-                    &reduction_op->identity, reduction_op->sizeof_rhs,
+                    reduction_op->identity, reduction_op->sizeof_rhs,
                     false /*own*/);
             }
           }
@@ -921,6 +921,12 @@ namespace Legion {
         commit_precondition = Runtime::merge_events(commit_preconditions);
       if (is_remote())
       {
+        // Keep the point futures alive until the asynchronous folds finish.
+        // pack_remote_complete already merged their events.
+        if (!reduction_fold_effects.empty())
+          commit_precondition = Runtime::merge_events(
+              commit_precondition,
+              Runtime::protect_event(reduction_instance_precondition));
         SliceRemoteCommit rez;
         pack_remote_commit(rez, commit_precondition);
         rez.dispatch(orig_proc.address_space(), remote_commit_precondition);

@@ -44,10 +44,6 @@ namespace Legion {
       virtual ContextID get_physical_tree_context(void) const override;
       virtual void compute_task_tree_coordinates(
           TaskTreeCoordinates& coordinatess) const override;
-      void inline_child_task(TaskOp* child);
-      virtual VariantImpl* select_inline_variant(
-          TaskOp* child, const std::vector<PhysicalRegion>& parent_regions,
-          std::deque<InstanceSet>& physical_instances) override;
       virtual bool is_leaf_context(void) const override;
       virtual RtEvent find_pointwise_dependence(
           uint64_t context_index, const DomainPoint& point, ShardID shard,
@@ -419,7 +415,6 @@ namespace Legion {
               memory_pools;
     protected:
       mutable LocalLock leaf_lock;
-      size_t inlined_tasks;
     };
 
   }  // namespace Internal

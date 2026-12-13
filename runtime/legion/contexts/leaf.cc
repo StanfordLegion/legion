@@ -39,7 +39,7 @@ namespace Legion {
             LEGION_DISTRIBUTED_HELP_ENCODE(
                 runtime->get_available_distributed_id(), LEAF_CONTEXT_DC),
             false /*perform registration*/, inline_task),
-        memory_pools(pools), inlined_tasks(0)
+        memory_pools(pools)
     //--------------------------------------------------------------------------
     {
 #ifdef LEGION_GC
@@ -79,79 +79,6 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
-    void LeafContext::inline_child_task(TaskOp* child)
-    //--------------------------------------------------------------------------
-    {
-      LegionSpy::log_inline_task(child->get_unique_id());
-      // Find the mapped physical regions associated with each of the
-      // child task's region requirements. If they aren't mapped then
-      // we need a mapping fence to ensure that all the mappings are
-      // done before we attempt to run this task. If they are all mapped
-      // though then we can run this right away.
-      std::vector<PhysicalRegion> child_regions(child->regions.size());
-      for (unsigned childidx = 0; childidx < child_regions.size(); childidx++)
-      {
-        const RegionRequirement& child_req = child->regions[childidx];
-        [[maybe_unused]] bool found = false;
-        for (unsigned our_idx = 0; our_idx < physical_regions.size(); our_idx++)
-        {
-          if (!physical_regions[our_idx].is_mapped())
-            continue;
-          const RegionRequirement& our_req = regions[our_idx];
-          const RegionTreeID our_tid = our_req.region.get_tree_id();
-          const IndexSpace our_space = our_req.region.get_index_space();
-          const RegionUsage our_usage(our_req);
-          if (!check_region_dependence(
-                  our_tid, our_space, our_req, our_usage, child_req,
-                  false /*ignore privileges*/))
-            continue;
-          child_regions[childidx] = physical_regions[our_idx];
-          found = true;
-          break;
-        }
-        legion_assert(found);
-      }
-      // Now select the variant for task based on the regions
-      std::deque<InstanceSet> physical_instances(child_regions.size());
-      VariantImpl* variant =
-          select_inline_variant(child, child_regions, physical_instances);
-      child->perform_inlining(variant, physical_instances);
-      // Finish the inlining of the child task to execute, note this doesn't
-      // wait for the effects of the children to be done, it just blocks to
-      // make sure the code for the children are done running on this processor
-      wait_for_inlined();
-    }
-
-    //--------------------------------------------------------------------------
-    VariantImpl* LeafContext::select_inline_variant(
-        TaskOp* child, const std::vector<PhysicalRegion>& parent_regions,
-        std::deque<InstanceSet>& physical_instances)
-    //--------------------------------------------------------------------------
-    {
-      VariantImpl* variant_impl = TaskContext::select_inline_variant(
-          child, parent_regions, physical_instances);
-      if (!variant_impl->is_leaf())
-      {
-        MapperManager* child_mapper =
-            runtime->find_mapper(executing_processor, child->map_id);
-        Error error(LEGION_MAPPER_EXCEPTION);
-        error << "Invalid mapper output from invocation of "
-                 "'select_task_variant' on mapper "
-              << child_mapper->get_mapper_name()
-              << ". Mapper selected an invalid variant ID " << variant_impl->vid
-              << " for inlining of task " << child->get_task_name() << " (UID "
-              << child->get_unique_id() << "). Parent task "
-              << owner_task->get_task_name() << " (UID "
-              << owner_task->get_unique_id()
-              << ") is a leaf task but mapper selected non-leaf variant "
-              << variant_impl->vid << " for task " << child->get_task_name()
-              << ".";
-        error.raise();
-      }
-      return variant_impl;
-    }
-
-    //--------------------------------------------------------------------------
     bool LeafContext::is_leaf_context(void) const
     //--------------------------------------------------------------------------
     {
@@ -165,11 +92,9 @@ namespace Legion {
         std::optional<unsigned> output_index)
     //--------------------------------------------------------------------------
     {
-      legion_assert(!output_index);
-      // The only reason we're here is if we're inlining index tasks
-      if (to_trigger.exists())
-        Runtime::trigger_event(to_trigger);
-      return RtEvent::NO_RT_EVENT;
+      // Should never be called: leaf tasks cannot launch operations or make
+      // future maps, so nothing can depend on points in a leaf context
+      std::abort();
     }
 
     //--------------------------------------------------------------------------
@@ -876,25 +801,10 @@ namespace Legion {
         Provenance* provenance)
     //--------------------------------------------------------------------------
     {
-      if (launcher.enable_inlining)
-      {
-        if (launcher.predicate == Predicate::FALSE_PRED)
-          return predicate_task_false(launcher, provenance);
-        IndividualTask* task = runtime->get_operation<IndividualTask>();
-        InnerContext* parent = owner_task->get_context();
-        Future result = task->initialize_task(
-            parent, launcher, provenance, false /*top level*/,
-            false /*must epoch*/, outputs);
-        inline_child_task(task);
-        return result;
-      }
-      else
-      {
-        Error error(LEGION_INTERFACE_EXCEPTION);
-        error << "Illegal execute task call performed in leaf task " << *this
-              << ".";
-        error.raise();
-      }
+      Error error(LEGION_INTERFACE_EXCEPTION);
+      error << "Illegal execute task call performed in leaf task " << *this
+            << ". Leaf tasks cannot launch tasks, not even inlined ones.";
+      error.raise();
     }
 
     //--------------------------------------------------------------------------
@@ -903,35 +813,11 @@ namespace Legion {
         std::vector<OutputRequirement>* outputs, Provenance* provenance)
     //--------------------------------------------------------------------------
     {
-      if (!launcher.must_parallelism && launcher.enable_inlining)
-      {
-        IndexSpace launch_space = launcher.launch_space;
-        if (!launch_space.exists())
-        {
-          Error error(LEGION_INTERFACE_EXCEPTION);
-          error << "Illegal execute index space call performed in leaf task "
-                << *this
-                << ". All inline leaf task index space launches must specify a "
-                   "launch index space.";
-          error.raise();
-        }
-        if (launcher.predicate == Predicate::FALSE_PRED)
-          return predicate_index_task_false(launch_space, launcher, provenance);
-        IndexTask* task = runtime->get_operation<IndexTask>();
-        InnerContext* parent = owner_task->get_context();
-        FutureMap result = task->initialize_task(
-            parent, launcher, launch_space, provenance, false /*track*/,
-            outputs);
-        inline_child_task(task);
-        return result;
-      }
-      else
-      {
-        Error error(LEGION_INTERFACE_EXCEPTION);
-        error << "Illegal execute index space call performed in leaf task "
-              << *this << ".";
-        error.raise();
-      }
+      Error error(LEGION_INTERFACE_EXCEPTION);
+      error << "Illegal execute index space call performed in leaf task "
+            << *this
+            << ". Leaf tasks cannot launch tasks, not even inlined ones.";
+      error.raise();
     }
 
     //--------------------------------------------------------------------------
@@ -941,36 +827,11 @@ namespace Legion {
         Provenance* provenance)
     //--------------------------------------------------------------------------
     {
-      if (!launcher.must_parallelism && launcher.enable_inlining)
-      {
-        IndexSpace launch_space = launcher.launch_space;
-        if (!launch_space.exists())
-        {
-          Error error(LEGION_INTERFACE_EXCEPTION);
-          error << "Illegal execute index space call performed in leaf task "
-                << *this
-                << ". All inline leaf task index space launches must specify a "
-                   "launch index space.";
-          error.raise();
-        }
-        if (launcher.predicate == Predicate::FALSE_PRED)
-          return predicate_index_task_reduce_false(
-              launcher, launch_space, redop, provenance);
-        IndexTask* task = runtime->get_operation<IndexTask>();
-        InnerContext* parent = owner_task->get_context();
-        Future result = task->initialize_task(
-            parent, launcher, launch_space, provenance, redop, deterministic,
-            false /*track*/, outputs);
-        inline_child_task(task);
-        return result;
-      }
-      else
-      {
-        Error error(LEGION_INTERFACE_EXCEPTION);
-        error << "Illegal execute index space call performed in leaf task "
-              << *this << ".";
-        error.raise();
-      }
+      Error error(LEGION_INTERFACE_EXCEPTION);
+      error << "Illegal execute index space call performed in leaf task "
+            << *this
+            << ". Leaf tasks cannot launch tasks, not even inlined ones.";
+      error.raise();
     }
 
     //--------------------------------------------------------------------------
@@ -1240,10 +1101,9 @@ namespace Legion {
         const TimingLauncher& launcher, Provenance* provenance)
     //--------------------------------------------------------------------------
     {
-      // We can permit timing operations in leaf tasks since they should
-      // just be done immediately. We can ignore any incoming futures on
-      // the launcher since we know they will have already triggered since
-      // the only futures made in leaf tasks are for inline execution.
+      // Timing is done immediately in leaf tasks. Incoming futures are ready:
+      // a leaf's future arguments are ready before it starts, and any future
+      // it makes itself is ready at once.
       FutureImpl* future = new FutureImpl(
           this, true /*register*/, runtime->get_available_distributed_id(),
           provenance);
@@ -1278,10 +1138,9 @@ namespace Legion {
         const TunableLauncher& launcher, Provenance* provenance)
     //--------------------------------------------------------------------------
     {
-      // We can permit timing operations in leaf tasks since they should
-      // just be done immediately. We can ignore any incoming futures on
-      // the launcher since we know they will have already triggered since
-      // the only futures made in leaf tasks are for inline execution.
+      // Tunables are selected immediately in leaf tasks. Incoming futures are
+      // ready: a leaf's future arguments are ready before it starts, and any
+      // future it makes itself is ready at once.
       FutureImpl* future = new FutureImpl(
           this, true /*register*/, runtime->get_available_distributed_id(),
           provenance);
