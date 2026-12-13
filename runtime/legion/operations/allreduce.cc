@@ -438,7 +438,7 @@ namespace Legion {
       {
         runtime_visible = targets.size();
         targets.emplace_back(FutureInstance::create_local(
-            &redop->identity, redop->sizeof_rhs, false /*own*/));
+            redop->identity, redop->sizeof_rhs, false /*own*/));
       }
       if (runtime_visible > 0)
         std::swap(targets.front(), targets[runtime_visible]);

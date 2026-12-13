@@ -88,15 +88,20 @@ namespace Legion {
       if (predication_state == PENDING_PREDICATE_STATE)
       {
         legion_assert(predicate != nullptr);
-        bool value = predicate->get_predicate(index, true_guard, false_guard);
-        if (false_guard.exists())
+        // Keep the guards local: if inlining falls back to the normal
+        // pipeline then the ready stage requires the members to be empty
+        PredEvent local_true_guard, local_false_guard;
+        bool value = predicate->get_predicate(
+            index, local_true_guard, local_false_guard);
+        if (local_false_guard.exists())
           // Wait for the predicate to resolve
           // If false was poisoned then the predicate resolved true
-          false_guard.wait_faultaware(value, true /*from application*/);
-        return value;
+          local_false_guard.wait_faultaware(value, true /*from application*/);
+        AutoLock o_lock(op_lock);
+        predication_state =
+            value ? PREDICATED_TRUE_STATE : PREDICATED_FALSE_STATE;
       }
-      else
-        return (predication_state == PREDICATED_TRUE_STATE);
+      return (predication_state == PREDICATED_TRUE_STATE);
     }
 
   }  // namespace Internal

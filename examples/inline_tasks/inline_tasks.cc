@@ -28,7 +28,6 @@ enum TaskIDs {
   INIT_FIELD_TASK_ID,
   STENCIL_TASK_ID,
   CHECK_TASK_ID,
-  INLINE_LEAF_TASK_ID,
 };
 
 enum FieldIDs {
@@ -272,18 +271,6 @@ void check_task(const Task *task,
     printf("SUCCESS!\n");
   else
     printf("FAILURE!\n");
-
-  // You can also inline leaf tasks into other leaf tasks
-  TaskLauncher inline_leaf_launcher(INLINE_LEAF_TASK_ID, TaskArgument()); 
-  inline_leaf_launcher.enable_inlining = true;
-  runtime->execute_task(ctx, inline_leaf_launcher);
-}
-
-void inline_leaf_task(const Task *task,
-                      const std::vector<PhysicalRegion> &regions,
-                      Context ctx, Runtime *runtime)
-{
-  printf("Hello from 'inline_leaf_task' being inlined into leaf 'check_task'\n");
 }
 
 // We need a custom mapper to tell the runtime to inline these tasks
@@ -343,12 +330,6 @@ int main(int argc, char **argv)
     Runtime::preregister_task_variant<check_task>(registrar, "check");
   }
 
-  {
-    TaskVariantRegistrar registrar(INLINE_LEAF_TASK_ID, "inline_leaf");
-    registrar.add_constraint(ProcessorConstraint(Processor::LOC_PROC));
-    registrar.set_leaf();
-    Runtime::preregister_task_variant<inline_leaf_task>(registrar, "inline_leaf");
-  }
   // Callback for registering the inline mapper
   Runtime::add_registration_callback(mapper_registration);
 

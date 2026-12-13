@@ -44,6 +44,10 @@ namespace Legion {
     {
       initialize_operation(ctx, provenance);
       fence_kind = kind;
+      // Inline launches order after this fence from the moment it is issued;
+      // tracing fences only bound trace replays, which never inline tasks
+      if ((kind == EXECUTION_FENCE) && !is_tracing_fence())
+        parent_ctx->record_issued_execution_fence(get_completion_event());
       if (need_future)
         result = Future(new FutureImpl(
             parent_ctx, true /*register*/,

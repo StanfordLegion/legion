@@ -1302,7 +1302,7 @@ namespace Legion {
           }
           else
             reduction_future.impl->set_local(
-                &reduction_op->identity, reduction_op->sizeof_rhs);
+                reduction_op->identity, reduction_op->sizeof_rhs);
         }
       }
       // Can check this without the lock since we know the predication state

@@ -105,7 +105,9 @@ namespace Legion {
         current_mapping_fence(nullptr), current_mapping_fence_gen(0),
         current_mapping_fence_index(0),
         current_execution_fence_event(exec_fence),
-        current_execution_fence_index(0), last_implicit_creation(nullptr),
+        current_execution_fence_index(0),
+        issued_execution_fence_event(exec_fence),
+        unflushed_execution_fence(false), last_implicit_creation(nullptr),
         last_implicit_creation_gen(0), current_priority(task_priority)
     //--------------------------------------------------------------------------
     {
@@ -8128,6 +8130,16 @@ namespace Legion {
     }
 
     //--------------------------------------------------------------------------
+    void InnerContext::record_issued_execution_fence(ApEvent fence_completion)
+    //--------------------------------------------------------------------------
+    {
+      // Called on the application thread when the fence is issued, so inline
+      // launches see it in program order even while the tracer buffers it
+      issued_execution_fence_event = fence_completion;
+      unflushed_execution_fence = true;
+    }
+
+    //--------------------------------------------------------------------------
     void InnerContext::begin_trace(
         TraceID tid, bool logical_only, bool static_trace,
         const std::set<RegionTreeID>* trees, bool deprecated,
@@ -10320,7 +10332,16 @@ namespace Legion {
       // The child waits in this thread for its futures, barriers, grants or
       // predicate before the application issues anything else: a buffered
       // producer of one of them must be issued first, and no trace replayed.
-      if (child->has_inline_waits())
+      bool needs_flush = child->has_inline_waits();
+      if (unflushed_execution_fence)
+      {
+        // Flush a pending fence that automatic tracing may still be buffering.
+        unflushed_execution_fence = false;
+        needs_flush =
+            needs_flush ||
+            !issued_execution_fence_event.has_triggered_faultignorant();
+      }
+      if (needs_flush)
         wait_on_blocking_call(
             BlockingCall(
                 BlockingCall::INLINE_CHILD,
@@ -10328,12 +10349,15 @@ namespace Legion {
             RtEvent::NO_RT_EVENT);
       // Check to see if the child is predicated
       // If it is wait for it to resolve
-      if (child->is_predicated_op())
+      if (child->is_predicated_op() &&
+          !child->get_predicate_value(total_children_count))
       {
-        // See if the predicate speculates false, if so return false
-        // and then we are done.
-        if (!child->get_predicate_value(total_children_count))
-          return true;
+        // Complete the child through its normal predicate-false path,
+        // which publishes its false results
+        register_executing_child(child);
+        LegionSpy::log_predicated_false_op(child->get_unique_op_id());
+        child->predicate_false();
+        return true;
       }
       // Find the mapped physical regions associated with each of the
       // child task's region requirements. If we don't have one then
@@ -10406,6 +10430,8 @@ namespace Legion {
         }
       }
       register_executing_child(child);
+      // Like children in the pipeline, start after the last execution fence
+      child->set_execution_fence_event(issued_execution_fence_event);
       // Now select the variant for task based on the regions
       std::deque<InstanceSet> physical_instances(child_regions.size());
       VariantImpl* variant =

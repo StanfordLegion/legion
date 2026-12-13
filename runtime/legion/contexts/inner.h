@@ -822,6 +822,7 @@ namespace Legion {
       void register_implicit_dependences(Operation* op);
     public:
       ApEvent get_current_execution_fence_event(void);
+      void record_issued_execution_fence(ApEvent fence_completion);
       // Break this into two pieces since we know that there are some
       // kinds of operations (like deletions) that want to act like
       // one-sided fences (e.g. waiting on everything before) but not
@@ -1232,6 +1233,10 @@ namespace Legion {
       uint64_t current_mapping_fence_index;
       ApEvent current_execution_fence_event;
       uint64_t current_execution_fence_index;
+      // The last execution fence issued, in issue order, for inline children
+      ApEvent issued_execution_fence_event;
+      // Whether the tracer may still be buffering that fence
+      bool unflushed_execution_fence;
       // We currently do not track dependences for dependent partitioning
       // operations on index partitions and their subspaces directly, so
       // we instead use this to ensure mapping dependence ordering with

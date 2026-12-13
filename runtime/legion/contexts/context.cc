@@ -975,6 +975,8 @@ namespace Legion {
     void TaskContext::handle_mispredication(void)
     //--------------------------------------------------------------------------
     {
+      // Inlined tasks resolve their predicates before they launch
+      legion_assert(!inline_task);
       // Issue a utility task to decrement the number of outstanding
       // tasks now that this task has started running
       owner_task->get_context()->decrement_pending(owner_task);
@@ -1330,7 +1332,7 @@ namespace Legion {
           this, true /*register*/, runtime->get_available_distributed_id(),
           provenance);
       const ReductionOp* reduction_op = runtime->get_reduction(redop);
-      result->set_local(&reduction_op->identity, reduction_op->sizeof_rhs);
+      result->set_local(reduction_op->identity, reduction_op->sizeof_rhs);
       return Future(result);
     }
 
