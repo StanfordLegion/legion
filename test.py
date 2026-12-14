@@ -126,12 +126,12 @@ legion_cxx_tests = [
     ['test/inline_semantics/inline_semantics', ['-mode', 'fence', '-ll:cpu', '2', '-lg:no_auto_tracing']],
     ['test/inline_semantics/inline_semantics', ['-mode', 'fence_traced', '-ll:cpu', '2']],
     ['test/remote_slice_reduction/remote_slice_reduction', []],
-    ['test/empty_preimage/empty_preimage', ['-ll:cpu', '3', '-kind', 'gather', '-mode', 'empty']],
-    ['test/empty_preimage/empty_preimage', ['-ll:cpu', '3', '-kind', 'scatter', '-mode', 'empty']],
-    ['test/empty_preimage/empty_preimage', ['-ll:cpu', '3', '-kind', 'copy', '-mode', 'empty']],
-    ['test/empty_preimage/empty_preimage', ['-ll:cpu', '3', '-kind', 'gather', '-mode', 'alt']],
-    ['test/empty_preimage/empty_preimage', ['-ll:cpu', '3', '-kind', 'disjoint', '-pdelay', '20']],
-    ['test/empty_preimage/empty_preimage', ['-ll:cpu', '3', '-kind', 'disjoint', '-pdelay', '20', '-trace', '0']],
+    ['test/empty_preimage/empty_preimage_test', ['-ll:cpu', '3', '-kind', 'gather', '-mode', 'empty']],
+    ['test/empty_preimage/empty_preimage_test', ['-ll:cpu', '3', '-kind', 'scatter', '-mode', 'empty']],
+    ['test/empty_preimage/empty_preimage_test', ['-ll:cpu', '3', '-kind', 'copy', '-mode', 'empty']],
+    ['test/empty_preimage/empty_preimage_test', ['-ll:cpu', '3', '-kind', 'gather', '-mode', 'alt']],
+    ['test/empty_preimage/empty_preimage_test', ['-ll:cpu', '3', '-kind', 'disjoint', '-pdelay', '20']],
+    ['test/empty_preimage/empty_preimage_test', ['-ll:cpu', '3', '-kind', 'disjoint', '-pdelay', '20', '-trace', '0']],
 ]
 
 legion_cxx_prof_tests = [
