@@ -253,20 +253,7 @@ namespace Realm {
     }
   }
 
-  void BackgroundWorkManager::configure_from_cmdline(std::vector<std::string> &cmdline)
-  {
-    CommandLineParser cp;
-    cp.add_option_int("-ll:bgwork", cfg.generic_workers)
-        .add_option_int("-ll:bgnuma", cfg.per_numa_workers)
-        .add_option_int("-ll:bgworkpin", cfg.pin_generic)
-        .add_option_int("-ll:bgnumapin", cfg.pin_numa)
-        .add_option_int("-ll:bgstack", cfg.worker_stacksize_in_kb)
-        .add_option_int("-ll:bgspin", cfg.worker_spin_interval)
-        .add_option_int("-ll:bgslice", cfg.work_item_timeslice);
-
-    bool ok = cp.parse_command_line(cmdline);
-    assert(ok);
-  }
+  void BackgroundWorkManager::configure(const Config &_cfg) { cfg = _cfg; }
 
   void BackgroundWorkManager::start_dedicated_workers(Realm::CoreReservationSet &crs)
   {
@@ -508,9 +495,14 @@ namespace Realm {
         BitMask unknown_bit = (unknown_mask & ~(unknown_mask - 1));
         unsigned unknown_slot = (elem * BITMASK_BITS) + ctz(unknown_bit);
 
-        // attempt to increment the user count for this slot so we can
-        //  peek at information that tells us if we want to service it
-        int prev_count = manager->work_item_usecounts[unknown_slot].fetch_add_acqrel(1);
+        // acquire a reference only while the slot is live - incrementing a
+        //  zero count could let another discoverer access a released slot
+        atomic<int> &usecount = manager->work_item_usecounts[unknown_slot];
+        int prev_count = usecount.load_acquire();
+        while(prev_count > 0) {
+          if(usecount.compare_exchange(prev_count, prev_count + 1))
+            break;
+        }
         if(prev_count > 0) {
           // slot pointer is valid and can't change until we decrement the
           //  use count again
@@ -536,16 +528,19 @@ namespace Realm {
 
           if(allowed)
             allowed_work_item_mask[elem] |= unknown_bit;
-        }
-        // unconditional decrement to match the increment
-        manager->work_item_usecounts[unknown_slot].fetch_sub(1);
 
-        known_work_item_mask[elem] |= unknown_bit;
+          // release our reads before release_slot can clear the slot pointer
+          usecount.fetch_sub_acqrel(1);
+
+          // Cache discovery only after acquiring a reference. A zero count
+          // can mean that we have not yet observed the slot assignment.
+          known_work_item_mask[elem] |= unknown_bit;
+        }
+
         unknown_mask &= ~unknown_bit;
       }
 
-      // now that everything is at least known, limit the active mask to
-      //  just things we're allowed to take
+      // Limit the active mask to slots we've discovered and are allowed to take.
       BitMask allowed_mask = (active_mask & allowed_work_item_mask[elem]);
 
       while(allowed_mask != 0) {

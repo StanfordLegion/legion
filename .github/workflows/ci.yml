@@ -1,4 +1,4 @@
-# Copyright 2025 Stanford University, NVIDIA Corporation
+# Copyright 2026 Stanford University, NVIDIA Corporation
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -29,14 +29,14 @@ concurrency:
 
 jobs:
   build:
-    name: ${{ matrix.config.os }}-${{ matrix.config.shared == 'ON' && 'shared' || 'static' }}-${{ matrix.config.cc }}-${{ matrix.config.build }}${{ matrix.config.cuda && format('-cuda{0}', matrix.config.cuda) || '' }}${{ matrix.config.ucx == 'ON' && '-ucx' || '' }}${{ matrix.config.gasnet == 'ON' && '-gasnet' || '' }}${{ matrix.config.kokkos == 'ON' && '-kokkos' || '' }}${{ matrix.config.openmp == 'ON' && '-openmp' || '' }}${{ matrix.config.python == 'ON' && '-python' || '' }}${{ matrix.config.sanitizer != 'NONE' && format('-{0}', matrix.config.sanitizer) || '' }}
+    name: ${{ matrix.config.os }}-${{ matrix.config.shared == 'ON' && 'shared' || 'static' }}-${{ matrix.config.cc }}-${{ matrix.config.build }}${{ matrix.config.cuda && format('-cuda{0}', matrix.config.cuda) || '' }}${{ matrix.config.ucx == 'ON' && '-ucx' || '' }}${{ matrix.config.gasnet == 'ON' && '-gasnet' || '' }}${{ matrix.config.mpi == 'ON' && '-mpi' || '' }}${{ matrix.config.kokkos == 'ON' && '-kokkos' || '' }}${{ matrix.config.openmp == 'ON' && '-openmp' || '' }}${{ matrix.config.python == 'ON' && '-python' || '' }}${{ matrix.config.sanitizer != 'NONE' && format('-{0}', matrix.config.sanitizer) || '' }}
     runs-on: ${{ matrix.config.os }}
     env:
       CPM_SOURCE_CACHE: "${{ github.workspace }}/.cache/cpm"
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_COMPRESS: "true"
       CCACHE_COMPRESS_LEVEL: "6"
-      CONFIG_KEY: ${{ matrix.config.os }}-${{ matrix.config.cc }}-${{ matrix.config.cuda }}-${{ matrix.config.build }}-${{ matrix.config.shared_lib }}-${{ matrix.config.openmp }}-${{ matrix.config.ucx }}-${{ matrix.config.gasnet }}-${{ matrix.config.python }}-${{ matrix.config.kokkos }}-${{ matrix.config.sanitizer }}
+      CONFIG_KEY: ${{ matrix.config.os }}-${{ matrix.config.cc }}-${{ matrix.config.cuda }}-${{ matrix.config.build }}-${{ matrix.config.shared_lib }}-${{ matrix.config.openmp }}-${{ matrix.config.ucx }}-${{ matrix.config.gasnet }}-${{ matrix.config.mpi }}-${{ matrix.config.python }}-${{ matrix.config.kokkos }}-${{ matrix.config.sanitizer }}
     strategy:
       fail-fast: false
       matrix:
@@ -106,6 +106,21 @@ jobs:
               cuda: '',
               openmp: 'ON',
               ucx: 'OFF',
+              gasnet: 'OFF',
+              mpi: 'ON',
+              python: 'OFF',
+              kokkos: 'OFF',
+              sanitizer: 'NONE'
+            }
+          - {
+              os: ubuntu-latest,
+              build: Release,
+              cc: "gcc", cxx: "g++",
+              ccache: ccache,
+              shared_lib: 'OFF',
+              cuda: '',
+              openmp: 'ON',
+              ucx: 'OFF',
               gasnet: 'ON',
               python: 'ON',
               kokkos: 'ON',
@@ -131,7 +146,7 @@ jobs:
               cc: "gcc", cxx: "g++",
               ccache: ccache,
               shared_lib: 'OFF',
-              cuda: '13.0.0',
+              cuda: '13.3.1',
               openmp: 'ON',
               ucx: 'OFF',
               gasnet: 'OFF',
@@ -140,7 +155,7 @@ jobs:
               sanitizer: 'NONE'
             }
           - {
-              os: ubuntu-latest,
+              os: ubuntu-24.04,
               build: Release,
               cc: "gcc", cxx: "g++",
               ccache: ccache,
@@ -205,6 +220,7 @@ jobs:
               openmp: 'ON',
               ucx: 'OFF',
               gasnet: 'OFF',
+              mpi: 'ON',
               python: 'OFF',
               kokkos: 'OFF',
               sanitizer: 'UBSAN'
@@ -245,14 +261,16 @@ jobs:
       # Unfortunately the openmpi package does a bunch of things that doesn't
       # allow it to be cached
       - name: Get Linux OpenMPI
-        if: ${{ startsWith(matrix.config.os, 'ubuntu') }}
+        if: >-
+          ${{ startsWith(matrix.config.os, 'ubuntu') &&
+              (matrix.config.mpi == 'ON' || matrix.config.gasnet == 'ON' || matrix.config.ucx == 'ON') }}
         # refresh the package index first - the runner image's baked-in lists go
         # stale and then point at .debs that have since been removed from the archive
         run: |
           $(which sudo) apt-get update
           $(which sudo) apt-get install -yy libopenmpi-dev
 
-      - uses: Jimver/cuda-toolkit@v0.2.27
+      - uses: Jimver/cuda-toolkit@v0.2.36
         name: Get CUDA
         if: ${{ matrix.config.cuda != '' }}
         with:
@@ -303,7 +321,7 @@ jobs:
         uses: actions/checkout@v4.2.2
         with:
           repository: kokkos/kokkos
-          ref: 4.0.01
+          ref: 4.7.04
           path: kokkos
 
       - name: Build Kokkos
@@ -312,6 +330,8 @@ jobs:
           cmake -S kokkos -B kokkos/build \
             ${{ matrix.config.cuda != '' && '-DKokkos_ARCH_AMPERE80=ON -DKokkos_ENABLE_CUDA=ON -DKokkos_ENABLE_CUDA_LAMBDA=ON -DKokkos_ENABLE_CUDA_UVM=OFF -DCMAKE_CXX_FLAGS=-DKOKKOS_IMPL_TURN_OFF_CUDA_HOST_INIT_CHECK' || ''}} \
             -DKokkos_ENABLE_COMPILE_AS_CMAKE_LANGUAGE=ON \
+            -DCMAKE_CXX_STANDARD=17 \
+            -DCMAKE_CUDA_STANDARD=17 \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_SHARED_LIBS=ON \
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
@@ -340,9 +360,11 @@ jobs:
                 -DBUILD_SHARED_LIBS=${{ matrix.config.shared_lib }}
                 -DREALM_BUILD_TESTS=ON -DREALM_BUILD_BENCHMARKS=ON -DREALM_BUILD_TUTORIALS=ON -DREALM_BUILD_EXAMPLES=ON
                 -DREALM_ENABLE_OPENMP=${{ matrix.config.openmp }}
+                -DREALM_ENABLE_MPI=${{ matrix.config.mpi || 'OFF' }}
                 -DREALM_ENABLE_UCX=${{ matrix.config.ucx }}
                 -DREALM_ENABLE_PYTHON=${{ matrix.config.python }}
                 -DREALM_ENABLE_CUDA=${{ matrix.config.cuda != '' && 'ON' || 'OFF' }}
+                ${{ steps.check_gpu.outputs.no_gpu == '1' && '-DCMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE=PRE_TEST' || '' }}
                 -DREALM_MIN_CUDA_ARCH=$REALM_MIN_CUDA_ARCH
                 -DREALM_ENABLE_KOKKOS=${{ matrix.config.kokkos }}
                 -DKokkos_ROOT=kokkos/install
@@ -351,6 +373,7 @@ jobs:
                 -DREALM_SANITIZER=${{ matrix.config.sanitizer }}
 
       - name: Build
+        shell: bash
         run:
           cmake --build build --parallel 4 --config ${{ matrix.config.build }} --verbose | tee build-new.log
 
@@ -385,6 +408,7 @@ jobs:
         if: matrix.config.cuda == '' || steps.check_gpu.outputs.no_gpu != '1'
         env:
           UCX_TLS: "^ib"
+          UBSAN_OPTIONS: ${{ matrix.config.sanitizer == 'UBSAN' && 'halt_on_error=1' || '' }}
         run:
           ctest --output-junit ${{ github.workspace }}/test-results.xml
                 --test-dir build
@@ -392,7 +416,7 @@ jobs:
                 --output-on-failure
                 --timeout 240
                 --parallel 4
-      
+
       - uses: test-summary/action@v2
         name: Upload Test Results
         if: always() && hashFiles('test-results.xml')
@@ -548,6 +572,201 @@ jobs:
         run:
           cmake --install build --parallel 4 --prefix install --config Release
 
+  gdb:
+    # Test realm-gdb.py script
+    name: gdb-ubuntu-${{ matrix.ubuntu }}-${{ matrix.arch }}-${{ matrix.build }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 120
+    container:
+      image: ubuntu:${{ matrix.ubuntu }}
+      # gdb attaches to programs, and turns off address space randomization
+      # for those it runs.
+      options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ['24.04', '26.04']
+        arch: [x86_64, aarch64]
+        # The build types that embed the script.
+        build: [Debug, RelWithDebInfo]
+    steps:
+      - name: Get Packages
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates cmake gdb git python3
+
+      - uses: actions/checkout@v4.2.2
+        with:
+          fetch-tags: true
+          fetch-depth: 100
+
+      - name: Show gdb
+        run: |
+          gdb --version | head -n 1
+          gdb -nx -batch -ex 'python import sys; print("Python " + sys.version)'
+          grep -m 1 "model name" /proc/cpuinfo || true
+
+      # (One dimension is all the tests need, and much quicker to build.)
+      - name: Configure
+        run:
+          cmake -S . -B build
+                -DCMAKE_BUILD_TYPE=${{ matrix.build }}
+                -DREALM_BUILD_TESTS=ON
+                -DREALM_BUILD_GDB_TESTS=ON
+                -DREALM_MAX_DIM=1
+
+      - name: Build
+        run:
+          cmake --build build --target realm_gdb_test --parallel $(nproc)
+
+      - name: Run Tests
+        run:
+          ctest --test-dir build
+                --label-regex gdb
+                --no-tests=error
+                --output-junit "$GITHUB_WORKSPACE/test-results.xml"
+                --output-on-failure
+                --parallel $(nproc)
+
+      - uses: test-summary/action@v2
+        name: Upload Test Results
+        if: always() && hashFiles('test-results.xml')
+        with:
+          paths: "test-results.xml"
+
+  freebsd:
+    # FreeBSD in a VM on a Linux host
+    name: freebsd-${{ matrix.release }}-x86_64-clang-Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['15.1']
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          fetch-tags: true
+          fetch-depth: 100
+
+      - name: Get Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage
+          # (So that QEMU can use KVM.)
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Start FreeBSD
+        run: |
+          .github/workflows/freebsd-vm.sh start ${{ matrix.release }}
+          .github/workflows/freebsd-vm.sh run 'env ASSUME_ALWAYS_YES=yes pkg install -y cmake-core git ninja python3'
+          .github/workflows/freebsd-vm.sh push . /root/realm
+
+      - name: Configure
+        run: >
+          .github/workflows/freebsd-vm.sh run
+          'cmake -S /root/realm -B /root/build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DREALM_BUILD_TESTS=ON -DREALM_BUILD_BENCHMARKS=ON -DREALM_BUILD_TUTORIALS=ON -DREALM_BUILD_EXAMPLES=ON'
+
+      - name: Build
+        run: >
+          .github/workflows/freebsd-vm.sh run
+          'cmake --build /root/build --parallel $(sysctl -n hw.ncpu)'
+
+      - name: Run Tests
+        run: >
+          .github/workflows/freebsd-vm.sh run
+          'ctest --test-dir /root/build
+          --output-junit /root/test-results.xml
+          --output-on-failure
+          --timeout 240
+          --parallel 4'
+
+      - name: Get Test Results
+        if: always()
+        run: .github/workflows/freebsd-vm.sh pull /root/test-results.xml test-results.xml || rm -f test-results.xml
+
+      - uses: test-summary/action@v2
+        name: Upload Test Results
+        if: always() && hashFiles('test-results.xml')
+        with:
+          paths: "test-results.xml"
+
+  gdb_freebsd:
+    # realm-gdb.py script on FreeBSD
+    name: gdb-freebsd-${{ matrix.release }}-x86_64-${{ matrix.build }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['15.1']
+        build: [Debug, RelWithDebInfo]
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          fetch-tags: true
+          fetch-depth: 100
+
+      - name: Get Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage
+          # (So that QEMU can use KVM.)
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Start FreeBSD
+        run: |
+          .github/workflows/freebsd-vm.sh start ${{ matrix.release }}
+          .github/workflows/freebsd-vm.sh run 'env ASSUME_ALWAYS_YES=yes pkg install -y cmake-core gdb git ninja python3'
+          .github/workflows/freebsd-vm.sh push . /root/realm
+
+      - name: Show gdb
+        run: |
+          .github/workflows/freebsd-vm.sh run 'gdb --version | head -n 1'
+          .github/workflows/freebsd-vm.sh run "gdb -nx -batch -ex 'python import sys; print(\"Python \" + sys.version)'"
+
+      - name: Configure
+        run: >
+          .github/workflows/freebsd-vm.sh run
+          'cmake -S /root/realm -B /root/build -G Ninja
+          -DCMAKE_BUILD_TYPE=${{ matrix.build }}
+          -DREALM_BUILD_TESTS=ON
+          -DREALM_BUILD_GDB_TESTS=ON
+          -DREALM_MAX_DIM=1'
+
+      - name: Build
+        run: >
+          .github/workflows/freebsd-vm.sh run
+          'cmake --build /root/build --target realm_gdb_test --parallel $(sysctl -n hw.ncpu)'
+
+      - name: Run Tests
+        run: >
+          .github/workflows/freebsd-vm.sh run
+          'ctest --test-dir /root/build
+          --label-regex gdb
+          --no-tests=error
+          --output-junit /root/test-results.xml
+          --output-on-failure
+          --parallel $(sysctl -n hw.ncpu)'
+
+      - name: Get Test Results
+        if: always()
+        run: .github/workflows/freebsd-vm.sh pull /root/test-results.xml test-results.xml || rm -f test-results.xml
+
+      - uses: test-summary/action@v2
+        name: Upload Test Results
+        if: always() && hashFiles('test-results.xml')
+        with:
+          paths: "test-results.xml"
+
   reuse:
     # https://reuse.software/
     name: Check REUSE & Copyright compliance
@@ -566,8 +785,8 @@ jobs:
       - name: Check copyright year is current for changed files
         if: steps.changed-files.outputs.any_changed
         run: |
-          grep -H "Copyright " ${{ steps.changed-files.outputs.all_changed_files }} | grep -v $(date +%Y) > /tmp/copyright_lines.txt || true
-          if [ -s copyright_lines.txt ]; then
+          grep -H "Copyright.*2[0-9]" ${{ steps.changed-files.outputs.all_changed_files }} | grep -v $(date +%Y) > /tmp/copyright_lines.txt || true
+          if [ -s /tmp/copyright_lines.txt ]; then
             echo "Copyright information out of date for files:";
             cut -d':' -f1 /tmp/copyright_lines.txt | sort | uniq
             exit 1

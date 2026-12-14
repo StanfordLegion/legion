@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Stanford University, NVIDIA Corporation
+ * Copyright 2026 Stanford University, NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -1897,7 +1897,7 @@ namespace Realm {
       if(enable_ipc &&
          (SharedMemoryInfo::create(shared_memory, size, nullptr, numa_node)))
 #else
-      std::string name = get_shm_name(mem->memory_id);
+      std::string name = get_shm_name(ID(me).id);
       if(enable_ipc &&
          (SharedMemoryInfo::create(shared_memory, size, name.c_str(), numa_node)))
 #endif

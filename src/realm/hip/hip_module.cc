@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Stanford University, NVIDIA Corporation
+ * Copyright 2026 Stanford University, NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -868,6 +868,25 @@ namespace Realm {
       unsigned d2d_stream_index =
           (next_d2d_stream.fetch_add(1) % module->config->cfg_d2d_streams);
       return device_to_device_streams[d2d_stream_index];
+    }
+
+    GPUStream *GPU::get_next_h2d_stream()
+    {
+      unsigned k = (next_h2d_stream.fetch_add(1) % hd_streams_per_dir);
+      return host_to_device_streams[k];
+    }
+
+    GPUStream *GPU::get_next_d2h_stream()
+    {
+      unsigned k = (next_d2h_stream.fetch_add(1) % hd_streams_per_dir);
+      return device_to_host_streams[k];
+    }
+
+    GPUStream *GPU::get_next_p2p_stream(int target_index)
+    {
+      const unsigned tgt = static_cast<unsigned>(target_index);
+      unsigned k = (next_p2p_stream[tgt].fetch_add(1) % p2p_streams_per_peer);
+      return peer_to_peer_streams[(tgt * p2p_streams_per_peer) + k];
     }
 
     const GPU::HipIpcMapping *GPU::find_ipc_mapping(Memory mem) const
@@ -1807,6 +1826,7 @@ namespace Realm {
       size_t chunks = copy_info.extents[0] / elem_size;
       copy_info.tile_size = static_cast<size_t>(
           static_cast<size_t>(sqrt(func_info.occ_num_threads) / chunks) * chunks);
+      assert(copy_info.tile_size > 0); // see transpose_kernel_fits
       size_t shared_mem_bytes =
           (copy_info.tile_size * (copy_info.tile_size + 1)) * copy_info.extents[0];
 
@@ -1823,9 +1843,46 @@ namespace Realm {
                                       config));
     }
 
+    // The number of tiles the gfx9 copy kernel splits a batch of rectangles into (see
+    // copy_rect in hip_memcpy.hip): 64 elements of a row, or as many whole rows of a
+    // narrower row as fit in 64 lanes while both row pitches are below 2^26 bytes.
+    static size_t count_copy_tiles(const AffineCopyInfo<3> &info, size_t log_elem_size)
+    {
+      const size_t pitch_limit = size_t(1) << (26 - log_elem_size); // in elements
+      size_t tiles = 0;
+      for(unsigned i = 0; i < info.num_rects; i++) {
+        const AffineCopyPair<3> &r = info.subrects[i];
+        const size_t e0 = r.extents[0], e1 = r.extents[1], e2 = r.extents[2];
+        if((e1 == 1) && (e2 == 1)) {
+          tiles += (e0 + 63) / 64;
+        } else if(e0 >= 64) {
+          tiles += ((e0 + 63) / 64) * e1 * e2;
+        } else {
+          const size_t rows_per_tile =
+              ((r.src.strides[0] | r.dst.strides[0]) < pitch_limit) ? (64 / e0) : 1;
+          tiles += ((e1 + rows_per_tile - 1) / rows_per_tile) * e2;
+        }
+      }
+      return tiles;
+    }
+
+    bool GPU::transpose_kernel_fits(size_t row_bytes, size_t elem_size) const
+    {
+      // launch_transpose_kernel makes its square tiles a whole number of rows of
+      // row_bytes / elem_size elements wide, and no wider than the square root of the
+      // kernel's block size
+      size_t log_elem_size = std::min(static_cast<size_t>(ctz(elem_size)),
+                                      HIP_MEMCPY_KERNEL_MAX2_LOG2_BYTES - 1);
+      const GPUFuncInfo &func_info = transpose_kernels[log_elem_size];
+      const size_t chunks = row_bytes / elem_size;
+      return (chunks > 0) &&
+             (static_cast<size_t>(sqrt(func_info.occ_num_threads) / chunks) > 0);
+    }
+
     void GPU::launch_batch_affine_kernel(void *copy_info, size_t dim, size_t elem_size,
                                          size_t volume, GPUStream *stream,
-                                         size_t arg_size)
+                                         size_t arg_size, unsigned max_blocks,
+                                         bool host_copy)
     {
       size_t log_elem_size = std::min(static_cast<size_t>(ctz(elem_size)),
                                       HIP_MEMCPY_KERNEL_MAX2_LOG2_BYTES - 1);
@@ -1834,8 +1891,40 @@ namespace Realm {
       assert(dim <= REALM_MAX_DIM);
       assert(dim >= 1);
       log_gpudma.info() << "launching batch affine kernel ";
-      GPUFuncInfo &func_info = batch_affine_kernels[dim - 1][log_elem_size];
-      launch_kernel(func_info, copy_info, volume, arg_size, stream);
+      const GPUFuncInfo &func_info =
+          host_copy ? batch_affine_host_kernels[dim - 1][log_elem_size]
+                    : batch_affine_kernels[dim - 1][log_elem_size];
+      if(volume == 0) {
+        return; // no rectangles; the kernel copies the first one without checking
+      }
+      // The kernel works in 256-thread blocks (on gfx9 each of the four waves copies
+      // whole tiles of the copy; see hip_memcpy.hip), so the blocks are always full
+      // size, and it loops over the copy, so a smaller grid is still correct.
+      // occ_num_blocks is the occupancy limit for blocks of this size (see the GPU
+      // constructor).
+      const unsigned num_threads = COPY_KERNEL_THREADS;
+      unsigned grid_cap = static_cast<unsigned>(func_info.occ_num_blocks);
+      if(max_blocks > 0) {
+        grid_cap = std::min(grid_cap, max_blocks);
+      }
+      size_t wanted = (volume + num_threads - 1) / num_threads;
+      if(tile_copy_kernels && (dim == 3)) {
+        // On gfx9 a wave copies whole tiles, so a grid of one thread per element is too
+        // small when the tiles are mostly empty: single-element rows whose pitch is 2^26
+        // bytes or more put one element in each tile, and 256 of them would get one
+        // block, whose four waves would copy 64 tiles each, one after another.  Ask for
+        // a wave per tile.
+        const size_t tiles = count_copy_tiles(
+            *static_cast<const AffineCopyInfo<3> *>(copy_info), log_elem_size);
+        wanted = std::max(wanted, (tiles + 3) / 4);
+      }
+      const unsigned num_blocks =
+          static_cast<unsigned>(std::min(wanted, static_cast<size_t>(grid_cap)));
+      void *config[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, copy_info,
+                        HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_size, HIP_LAUNCH_PARAM_END};
+      CHECK_HIP(hipModuleLaunchKernel(func_info.func, num_blocks, 1, 1, num_threads, 1, 1,
+                                      /* shared_mem_bytes */ 0, stream->get_stream(),
+                                      nullptr, config));
     }
 
     void GPU::launch_indirect_copy_kernel(void *copy_info, size_t dim, size_t addr_size,
@@ -1921,15 +2010,33 @@ namespace Realm {
 
       event_pool.init_pool();
 
-      host_to_device_stream = new GPUStream(this, worker);
-      device_to_host_stream = new GPUStream(this, worker);
+      hd_streams_per_dir = std::max(1u, module->config->cfg_hd_streams);
+      host_to_device_streams.resize(hd_streams_per_dir, nullptr);
+      device_to_host_streams.resize(hd_streams_per_dir, nullptr);
+      for(unsigned k = 0; k < hd_streams_per_dir; k++) {
+        host_to_device_streams[k] =
+            new GPUStream(this, worker, module->config->cfg_dma_stream_priority);
+        device_to_host_streams[k] =
+            new GPUStream(this, worker, module->config->cfg_dma_stream_priority);
+      }
 
       hipDevice_t dev;
-      int numSMs;
 
       CHECK_HIP(hipGetDevice(&dev));
-      CHECK_HIP(
-          hipDeviceGetAttribute(&numSMs, hipDeviceAttributeMultiprocessorCount, dev));
+
+      // An integrated GPU's host memory is its own memory, so copies to and from it are
+      // not limited by a host link (see cfg_host_copy_blocks).
+      int integrated = 0;
+      CHECK_HIP(hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev));
+      host_link = (integrated == 0);
+      host_copy_max_blocks = host_link ? module->config->cfg_host_copy_blocks : 0;
+#ifdef __HIP_PLATFORM_AMD__
+      // gfx9 (CDNA) GPUs run the tile copy kernel (see hip_memcpy.hip)
+      tile_copy_kernels = (info->major == 9);
+#endif
+      log_gpu.info() << "GPU " << info->index << ": integrated=" << integrated
+                     << " host_copy_max_blocks=" << host_copy_max_blocks;
+
       CHECK_HIP(hipModuleLoadData(&device_module, (void *)realm_hip_fatbin));
 
       // hipModuleOccupancyMaxPotentialBlockSize ignores __launch_bounds__ on HIP (unlike
@@ -1946,11 +2053,27 @@ namespace Realm {
                                                        dyn_shared_mem, max_tpb);
       };
 
+      // The batch affine copy kernels always run in blocks of COPY_KERNEL_THREADS (see
+      // launch_batch_affine_kernel), so their grid limit is the number of blocks of that
+      // size that fit on the GPU at once, not the one for whatever block size the
+      // occupancy calculator would prefer.
+      int num_cus = 0;
+      CHECK_HIP(
+          hipDeviceGetAttribute(&num_cus, hipDeviceAttributeMultiprocessorCount, dev));
+      auto copy_kernel_occupancy = [num_cus](GPUFuncInfo &fi) {
+        int blocks_per_cu = 0;
+        hipError_t e = hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_per_cu, fi.func, COPY_KERNEL_THREADS, 0);
+        fi.occ_num_threads = COPY_KERNEL_THREADS;
+        fi.occ_num_blocks = std::max(blocks_per_cu, 1) * std::max(num_cus, 1);
+        return e;
+      };
+
       for(unsigned int log_bit_sz = 0; log_bit_sz < HIP_MEMCPY_KERNEL_MAX2_LOG2_BYTES;
           log_bit_sz++) {
         const unsigned int bit_sz = 8U << log_bit_sz;
         GPUFuncInfo func_info;
-        char name[30];
+        char name[64];
         std::snprintf(name, sizeof(name), "memcpy_transpose%u", bit_sz);
         CHECK_HIP(hipModuleGetFunction(&func_info.func, device_module, name));
 
@@ -1987,10 +2110,13 @@ namespace Realm {
         for(unsigned int d = 1; d <= HIP_MAX_DIM; d++) {
           std::snprintf(name, sizeof(name), "memcpy_affine_batch%uD_%u", d, bit_sz);
           CHECK_HIP(hipModuleGetFunction(&func_info.func, device_module, name));
-          // No shared memory used; allow the driver to choose the optimal block size.
-          CHECK_HIP(occupancy_max_block_size(
-              &func_info.occ_num_blocks, &func_info.occ_num_threads, func_info.func, 0));
+          CHECK_HIP(copy_kernel_occupancy(func_info));
           batch_affine_kernels[d - 1][log_bit_sz] = func_info;
+
+          std::snprintf(name, sizeof(name), "memcpy_affine_host_batch%uD_%u", d, bit_sz);
+          CHECK_HIP(hipModuleGetFunction(&func_info.func, device_module, name));
+          CHECK_HIP(copy_kernel_occupancy(func_info));
+          batch_affine_host_kernels[d - 1][log_bit_sz] = func_info;
 
           std::snprintf(name, sizeof(name), "fill_affine_large%uD_%u", d, bit_sz);
           CHECK_HIP(hipModuleGetFunction(&func_info.func, device_module, name));
@@ -2022,14 +2148,23 @@ namespace Realm {
       device_to_device_streams.resize(module->config->cfg_d2d_streams, 0);
       for(unsigned i = 0; i < module->config->cfg_d2d_streams; i++)
         device_to_device_streams[i] =
-            new GPUStream(this, worker, module->config->cfg_d2d_stream_priority);
+            new GPUStream(this, worker, module->config->cfg_dma_stream_priority);
 
-      // only create p2p streams for devices we can talk to
-      peer_to_peer_streams.resize(module->gpu_info.size(), nullptr);
+      // only create p2p streams for devices we can talk to.  cfg_p2p_streams of them
+      // per peer lets concurrent copies to the SAME peer overlap rather than serialising
+      // behind whatever is already queued.  Clamped to >=1 so the round-robin modulo in
+      // get_next_p2p_stream cannot divide by zero.  info->peers includes this GPU
+      // itself, but copies within one GPU use the d2d streams, so skip it.
+      p2p_streams_per_peer = std::max(1u, module->config->cfg_p2p_streams);
+      peer_to_peer_streams.resize(module->gpu_info.size() * p2p_streams_per_peer,
+                                  nullptr);
+      next_p2p_stream.resize(module->gpu_info.size(), atomic<unsigned>(0));
       for(std::vector<GPUInfo *>::const_iterator it = module->gpu_info.begin();
           it != module->gpu_info.end(); ++it)
-        if(info->peers.count((*it)->device) != 0)
-          peer_to_peer_streams[(*it)->index] = new GPUStream(this, worker);
+        if(((*it)->index != info->index) && (info->peers.count((*it)->device) != 0))
+          for(unsigned k = 0; k < p2p_streams_per_peer; k++)
+            peer_to_peer_streams[((*it)->index * p2p_streams_per_peer) + k] =
+                new GPUStream(this, worker, module->config->cfg_dma_stream_priority);
 
       task_streams.resize(module->config->cfg_task_streams);
       for(unsigned i = 0; i < module->config->cfg_task_streams; i++)
@@ -2045,8 +2180,8 @@ namespace Realm {
       event_pool.empty_pool();
 
       // destroy streams
-      delete host_to_device_stream;
-      delete device_to_host_stream;
+      delete_container_contents(host_to_device_streams);
+      delete_container_contents(device_to_host_streams);
 
       delete_container_contents(device_to_device_streams);
 
@@ -2055,9 +2190,8 @@ namespace Realm {
         if(*it)
           delete *it;
 
-      for(std::map<NodeID, GPUStream *>::iterator it = hipipc_streams.begin();
-          it != hipipc_streams.end(); ++it)
-        delete it->second;
+      for(auto &peer : hipipc_streams)
+        delete_container_contents(peer.second.streams);
 
       delete_container_contents(task_streams);
 
@@ -2324,24 +2458,6 @@ namespace Realm {
     //
     // class HipModuleConfig
 
-    HipModuleConfig::HipModuleConfig(void)
-      : ModuleConfig("hip")
-    {
-      config_map.insert({"gpu", &cfg_num_gpus});
-      config_map.insert({"zcmem", &cfg_zc_mem_size});
-      config_map.insert({"fbmem", &cfg_fb_mem_size});
-      config_map.insert({"ib_fbmem", &cfg_fb_ib_size});
-      config_map.insert({"ib_zcmem", &cfg_zc_ib_size});
-      config_map.insert({"uvmem", &cfg_uvm_mem_size});
-      config_map.insert({"use_dynamic_fb", &cfg_use_dynamic_fb});
-      config_map.insert({"dynfb_max_size", &cfg_dynfb_max_size});
-      config_map.insert({"task_streams", &cfg_task_streams});
-      config_map.insert({"d2d_streams", &cfg_d2d_streams});
-
-      resource_map.insert({"gpu", &res_num_gpus});
-      resource_map.insert({"fbmem", &res_min_fbmem_size});
-    }
-
     bool HipModuleConfig::discover_resource(void)
     {
       hip_init_code = hipGetDeviceCount(&res_num_gpus);
@@ -2363,7 +2479,7 @@ namespace Realm {
       return resource_discover_finished;
     }
 
-    void HipModuleConfig::configure_from_cmdline(std::vector<std::string> &cmdline)
+    void HipModuleConfig::parse_cmdline(std::vector<std::string> &cmdline)
     {
       // first order of business - read command line parameters
       CommandLineParser cp;
@@ -2379,7 +2495,9 @@ namespace Realm {
           .add_option_string("-ll:gpu_ids", cfg_gpu_idxs)
           .add_option_int("-ll:streams", cfg_task_streams)
           .add_option_int("-ll:d2d_streams", cfg_d2d_streams)
-          .add_option_int("-ll:d2d_priority", cfg_d2d_stream_priority)
+          .add_option_int("-ll:p2p_streams", cfg_p2p_streams)
+          .add_option_int("-ll:hd_streams", cfg_hd_streams)
+          .add_option_int("-ll:dma_stream_priority", cfg_dma_stream_priority)
           .add_option_int("-ll:gpuworkthread", cfg_use_worker_threads)
           .add_option_int("-ll:gpuworker", cfg_use_shared_worker)
           .add_option_int("-ll:pin", cfg_pin_sysmem)
@@ -2391,11 +2509,12 @@ namespace Realm {
           .add_option_int("-hip:maxctxsync", cfg_max_ctxsync_threads)
           .add_option_int("-hip:mtdma", cfg_multithread_dma)
           .add_option_int_units("-hip:hostreg", cfg_hostreg_limit, 'm')
+          .add_option_int("-hip:host_copy_blocks", cfg_host_copy_blocks)
           .add_option_int("-hip:ipc", cfg_use_hip_ipc);
 
       bool ok = cp.parse_command_line(cmdline);
       if(!ok) {
-        log_gpu.error() << "error reading HIP command line parameters";
+        log_gpu.fatal() << "error reading HIP command line parameters";
         exit(1);
       }
     }
@@ -2419,9 +2538,6 @@ namespace Realm {
       , uvm_base(0)
       , uvmmem(0)
       , hipipc_condvar(hipipc_mutex)
-      , hipipc_responses_needed(0)
-      , hipipc_releases_needed(0)
-      , hipipc_exports_remaining(0)
     {
       assert(!hip_module_singleton);
       hip_module_singleton = this;
@@ -2440,7 +2556,49 @@ namespace Realm {
 
     /*static*/ ModuleConfig *HipModule::create_module_config(RuntimeImpl *runtime)
     {
+      static constexpr ModuleConfig::Property properties[] = {
+          ModuleConfig::property<&HipModuleConfig::cfg_num_gpus>("gpu"),
+          ModuleConfig::property<&HipModuleConfig::cfg_zc_mem_size>("zcmem"),
+          ModuleConfig::property<&HipModuleConfig::cfg_fb_mem_size>("fbmem"),
+          ModuleConfig::property<&HipModuleConfig::cfg_fb_ib_size>("ib_fbmem"),
+          ModuleConfig::property<&HipModuleConfig::cfg_zc_ib_size>("ib_zcmem"),
+          ModuleConfig::property<&HipModuleConfig::cfg_uvm_mem_size>("uvmem"),
+          ModuleConfig::property<&HipModuleConfig::cfg_use_dynamic_fb>("use_dynamic_fb"),
+          ModuleConfig::property<&HipModuleConfig::cfg_dynfb_max_size>("dynfb_max_size"),
+          ModuleConfig::property<&HipModuleConfig::cfg_task_streams>("task_streams"),
+          ModuleConfig::property<&HipModuleConfig::cfg_d2d_streams>("d2d_streams"),
+          ModuleConfig::property<&HipModuleConfig::cfg_p2p_streams>("p2p_streams"),
+          ModuleConfig::property<&HipModuleConfig::cfg_hd_streams>("hd_streams"),
+          ModuleConfig::property<&HipModuleConfig::cfg_host_copy_blocks>(
+              "host_copy_blocks"),
+          ModuleConfig::property<&HipModuleConfig::cfg_dma_stream_priority>(
+              "dma_stream_priority"),
+          ModuleConfig::property<&HipModuleConfig::cfg_use_worker_threads>(
+              "use_worker_threads"),
+          ModuleConfig::property<&HipModuleConfig::cfg_use_shared_worker>(
+              "use_shared_worker"),
+          ModuleConfig::property<&HipModuleConfig::cfg_pin_sysmem>("pin_sysmem"),
+          ModuleConfig::property<&HipModuleConfig::cfg_fences_use_callbacks>(
+              "fences_use_callbacks"),
+          ModuleConfig::property<&HipModuleConfig::cfg_skip_gpu_count>("skip_gpu_count"),
+          ModuleConfig::property<&HipModuleConfig::cfg_skip_busy_gpus>("skip_busy_gpus"),
+          ModuleConfig::property<&HipModuleConfig::cfg_min_avail_mem>("min_avail_mem"),
+          ModuleConfig::property<&HipModuleConfig::cfg_task_context_sync>(
+              "task_context_sync"),
+          ModuleConfig::property<&HipModuleConfig::cfg_max_ctxsync_threads>(
+              "max_ctxsync_threads"),
+          ModuleConfig::property<&HipModuleConfig::cfg_multithread_dma>(
+              "multithread_dma"),
+          ModuleConfig::property<&HipModuleConfig::cfg_hostreg_limit>("hostreg_limit"),
+          ModuleConfig::property<&HipModuleConfig::cfg_use_hip_ipc>("use_hip_ipc"),
+      };
+      static constexpr ModuleConfig::Property resources[] = {
+          ModuleConfig::property<HipModuleConfig, &HipModuleConfig::res_num_gpus>("gpu"),
+          ModuleConfig::property<HipModuleConfig, &HipModuleConfig::res_min_fbmem_size>(
+              "fbmem"),
+      };
       HipModuleConfig *config = new HipModuleConfig();
+      ModuleConfig::bind<HipModuleConfig>(properties, resources);
       if(config->discover_resource() == false) {
         log_gpu.error("We are not able to discover the HIP resources.");
       }
@@ -2450,8 +2608,7 @@ namespace Realm {
     /*static*/ Module *HipModule::create_module(RuntimeImpl *runtime)
     {
       HipModule *m = new HipModule(runtime);
-      HipModuleConfig *config =
-          checked_cast<HipModuleConfig *>(runtime->get_module_config("hip"));
+      HipModuleConfig *config = runtime->get_module_config<HipModuleConfig>();
       assert(config != nullptr);
       assert(config->finish_configured);
       assert(m->name == config->get_name());
@@ -2571,6 +2728,13 @@ namespace Realm {
           if(v >= gpu_info.size()) {
             log_gpu.fatal() << "requested hip device id out of range: " << v
                             << " >= " << gpu_info.size();
+            abort();
+          }
+          // each GPU processor must have a device of its own
+          if(std::find(fixed_indices.begin(), fixed_indices.end(), v) !=
+             fixed_indices.end()) {
+            log_gpu.fatal() << "duplicate hip device id in device list: " << v
+                            << " (a device can be used by only one GPU processor)";
             abort();
           }
           fixed_indices.push_back(v);
@@ -2823,17 +2987,18 @@ namespace Realm {
 
         // add the managed memory to any GPU capable of coherent access
         for(unsigned i = 0; i < gpus.size(); i++) {
-          int concurrent_access;
+          auto *gpu = gpus[i];
+          int concurrent_access = 0;
+          hipError_t status;
           {
-            AutoGPUContext agc(gpus[i]);
-            hipError_t err = hipDeviceGetAttribute(
-                &concurrent_access, hipDeviceAttributeConcurrentManagedAccess,
-                gpus[i]->info->device);
-            assert(err == hipSuccess);
+            AutoGPUContext agc(gpu);
+            status = hipDeviceGetAttribute(&concurrent_access,
+                                           hipDeviceAttributeConcurrentManagedAccess,
+                                           gpu->info->device);
           }
 
-          if(concurrent_access) {
-            gpus[i]->managed_mems.insert(uvmmem->me);
+          if((status == hipSuccess) && concurrent_access) {
+            gpu->managed_mems.insert(uvmmem->me);
           } else {
             log_gpu.warning()
                 << "GPU #" << i
@@ -2854,6 +3019,18 @@ namespace Realm {
       for(std::vector<GPU *>::iterator it = gpus.begin(); it != gpus.end(); it++)
         (*it)->create_processor(runtime,
                                 2 << 20); // TODO: don't use hardcoded stack size...
+    }
+
+    /*static*/ void HipModule::configure_ipc_peers()
+    {
+#ifdef REALM_ON_LINUX
+      HipModule *module = hip_module_singleton;
+      const bool enabled =
+          module && module->config->cfg_use_hip_ipc && !module->gpus.empty();
+      NodeSet peers = Network::find_ipc_peers(enabled);
+      if(enabled)
+        module->hipipc_pending_responses.swap(peers);
+#endif
     }
 
     // create any DMA channels provided by the module (default == do nothing)
@@ -2932,33 +3109,25 @@ namespace Realm {
         }
       }
 
-      // ask any ipc-able nodes to share handles with us
-      if(config->cfg_use_hip_ipc) {
-        NodeSet ipc_peers = Network::all_peers;
-
 #ifdef REALM_ON_LINUX
-        if(!ipc_peers.empty()) {
-          log_hipipc.info() << "requesting hip ipc handles from " << ipc_peers.size()
-                            << " peers";
+      // Responses can arrive as soon as the request is sent.
+      const NodeSet ipc_peers = hipipc_pending_responses;
+      if(!ipc_peers.empty()) {
+        log_hipipc.info() << "requesting hip ipc handles from " << ipc_peers.size()
+                          << " peers";
 
-          // we'll need a reponse (and ultimately, a release) from each peer
-          hipipc_responses_needed.fetch_add(ipc_peers.size());
-          hipipc_releases_needed.fetch_add(ipc_peers.size());
+        ActiveMessage<HipIpcRequest> amsg(ipc_peers);
+        amsg->hostid = gethostid();
+        amsg.commit();
 
-          ActiveMessage<HipIpcRequest> amsg(ipc_peers);
-          amsg->hostid = gethostid();
-          amsg.commit();
-
-          // wait for responses
-          {
-            AutoLock<> al(hipipc_mutex);
-            while(hipipc_responses_needed.load_acquire() > 0)
-              hipipc_condvar.wait();
-          }
-          log_hipipc.info() << "responses complete";
+        {
+          AutoLock<> al(hipipc_mutex);
+          while(!hipipc_pending_responses.empty())
+            hipipc_condvar.wait();
         }
-#endif
+        log_hipipc.info() << "responses complete";
       }
+#endif
 
       // now actually let each GPU make its channels
       for(std::vector<GPU *>::iterator it = gpus.begin(); it != gpus.end(); it++)
@@ -2977,36 +3146,13 @@ namespace Realm {
     //  nodes, this must be done in the pre-detach cleanup
     void HipModule::pre_detach_cleanup(void)
     {
-      if(config->cfg_use_hip_ipc) {
-        // release all of our ipc mappings, notify our peers
-        NodeSet ipc_peers;
-
-        for(std::vector<GPU *>::iterator it = gpus.begin(); it != gpus.end(); ++it) {
-          if(!(*it)->hipipc_mappings.empty()) {
-            AutoGPUContext agc(*it);
-
-            for(std::vector<GPU::HipIpcMapping>::iterator it2 =
-                    (*it)->hipipc_mappings.begin();
-                it2 != (*it)->hipipc_mappings.end(); ++it2) {
-              ipc_peers.add(it2->owner);
-              CHECK_HIP(hipIpcCloseMemHandle((void *)(it2->local_base)));
-            }
-          }
-        }
-
-        if(!ipc_peers.empty()) {
-          ActiveMessage<HipIpcRelease> amsg(ipc_peers);
-          amsg.commit();
-        }
-
-        // now wait for similar notifications from any peers we gave mappings
-        //  to before we start freeing the underlying allocations
-        {
-          AutoLock<> al(hipipc_mutex);
-          while(hipipc_releases_needed.load_acquire() > 0)
-            hipipc_condvar.wait();
-        }
-        log_hipipc.info() << "releases complete";
+      for(GPU *gpu : gpus) {
+        if(gpu->hipipc_mappings.empty())
+          continue;
+        AutoGPUContext agc(gpu);
+        for(const GPU::HipIpcMapping &mapping : gpu->hipipc_mappings)
+          CHECK_HIP(hipIpcCloseMemHandle(reinterpret_cast<void *>(mapping.local_base)));
+        gpu->hipipc_mappings.clear();
       }
     }
 
@@ -3163,7 +3309,7 @@ namespace Realm {
       return true;
     }
 
-    // active messages for establishing cuda ipc mappings
+    // active messages for establishing HIP IPC mappings
 
     struct HipIpcResponseEntry {
       Memory mem;
@@ -3180,14 +3326,14 @@ namespace Realm {
                                                   const void *data, size_t datalen)
     {
       log_hipipc.info() << "request from node " << sender;
-      assert(hip_module_singleton);
+      HipModule *module = hip_module_singleton;
 
       std::vector<HipIpcResponseEntry> exported;
 
-      // only export if we've got ipc enabled locally
       bool do_export = false;
-      if(hip_module_singleton->config->cfg_use_hip_ipc) {
 #ifdef REALM_ON_LINUX
+      if(module && module->config->cfg_use_hip_ipc &&
+         Network::shared_peers.contains(sender)) {
         // host id has to match as well
         long hostid = gethostid();
         if(hostid == args.hostid)
@@ -3195,36 +3341,24 @@ namespace Realm {
         else
           log_hipipc.info() << "hostid mismatch - us=" << hostid
                             << " them=" << args.hostid;
-#endif
       }
+#endif
 
       if(do_export) {
-        for(std::vector<GPU *>::iterator it = hip_module_singleton->gpus.begin();
-            it != hip_module_singleton->gpus.end(); ++it) {
+        for(GPU *gpu : module->gpus) {
+          if(!gpu->fbmem)
+            continue;
           HipIpcResponseEntry entry;
-          {
-            AutoGPUContext agc(*it);
-
-            hipError_t ret = hipIpcGetMemHandle(&entry.handle, (*it)->fbmem_base);
-            log_hipipc.info() << "getmem handle " << std::hex << (*it)->fbmem_base
-                              << std::dec << " -> " << ret;
-            if(ret == hipSuccess) {
-              entry.mem = (*it)->fbmem->me;
-              entry.base_ptr = reinterpret_cast<uintptr_t>((*it)->fbmem_base);
-              exported.push_back(entry);
-            }
+          AutoGPUContext agc(gpu);
+          hipError_t ret = hipIpcGetMemHandle(&entry.handle, gpu->fbmem_base);
+          log_hipipc.info() << "getmem handle " << static_cast<void *>(gpu->fbmem_base)
+                            << " -> " << ret;
+          if(ret == hipSuccess) {
+            entry.mem = gpu->fbmem->me;
+            entry.base_ptr = reinterpret_cast<uintptr_t>(gpu->fbmem_base);
+            exported.push_back(entry);
           }
         }
-      }
-
-      // if we're not exporting anything to this requestor, don't wait for
-      //  a release either (having the count hit 0 here is a weird corner
-      //  case)
-      if(exported.empty()) {
-        AutoLock<> al(hip_module_singleton->hipipc_mutex);
-        int prev = hip_module_singleton->hipipc_releases_needed.fetch_sub(1);
-        if(prev == 1)
-          hip_module_singleton->hipipc_condvar.broadcast();
       }
 
       size_t bytes = exported.size() * sizeof(HipIpcResponseEntry);
@@ -3244,82 +3378,53 @@ namespace Realm {
                                                    const HipIpcResponse &args,
                                                    const void *data, size_t datalen)
     {
-      assert(hip_module_singleton);
+      HipModule *module = hip_module_singleton;
+      assert(module);
 
       assert(datalen == (args.count * sizeof(HipIpcResponseEntry)));
       const HipIpcResponseEntry *entries = static_cast<const HipIpcResponseEntry *>(data);
 
-      if(args.count) {
-        for(std::vector<GPU *>::iterator it = hip_module_singleton->gpus.begin();
-            it != hip_module_singleton->gpus.end(); ++it) {
-          {
-            AutoGPUContext agc(*it);
+      if(args.count != 0) {
+        for(GPU *gpu : module->gpus) {
+          AutoGPUContext agc(gpu);
+          for(unsigned i = 0; i < args.count; i++) {
+            void *dptr = nullptr;
+            hipError_t ret = hipIpcOpenMemHandle(&dptr, entries[i].handle,
+                                                 hipIpcMemLazyEnablePeerAccess);
+            log_hipipc.info() << "open result " << entries[i].mem << " orig=" << std::hex
+                              << entries[i].base_ptr << " local=" << dptr << std::dec
+                              << " ret=" << ret;
+            if(ret != hipSuccess)
+              continue;
 
-            // attempt to import each entry
-            for(unsigned i = 0; i < args.count; i++) {
-              void *dptr;
-              hipError_t ret = hipIpcOpenMemHandle(&dptr, entries[i].handle,
-                                                   hipIpcMemLazyEnablePeerAccess);
-              log_hipipc.info() << "open result " << entries[i].mem
-                                << " orig=" << std::hex << entries[i].base_ptr
-                                << " local=" << dptr << std::dec << " ret=" << ret;
+            GPU::HipIpcMapping mapping;
+            mapping.owner = sender;
+            mapping.mem = entries[i].mem;
+            mapping.local_base = reinterpret_cast<uintptr_t>(dptr);
+            mapping.address_offset = entries[i].base_ptr - mapping.local_base;
 
-              if(ret != hipSuccess)
-                continue; // complain louder?
-
-              // take the cudaipc mutex to actually add the mapping
-              GPU::HipIpcMapping mapping;
-              mapping.owner = sender;
-              mapping.mem = entries[i].mem;
-              mapping.local_base = reinterpret_cast<uintptr_t>(dptr);
-              mapping.address_offset = reinterpret_cast<uintptr_t>(entries[i].base_ptr) -
-                                       reinterpret_cast<uintptr_t>(dptr);
-              {
-                AutoLock<> al(hip_module_singleton->hipipc_mutex);
-                (*it)->hipipc_mappings.push_back(mapping);
-
-                // do we have a stream for this target?
-                if((*it)->hipipc_streams.count(sender) == 0)
-                  (*it)->hipipc_streams[sender] = new GPUStream(*it, (*it)->worker);
-              }
+            AutoLock<> al(module->hipipc_mutex);
+            GPU::IpcStreamPool &pool = gpu->hipipc_streams[mapping.mem];
+            if(pool.streams.empty()) {
+              for(unsigned k = 0; k < gpu->p2p_streams_per_peer; k++)
+                pool.streams.push_back(new GPUStream(
+                    gpu, gpu->worker, module->config->cfg_dma_stream_priority));
             }
+            mapping.stream_pool = &pool;
+            gpu->hipipc_mappings.push_back(mapping);
           }
         }
       }
 
-      // decrement the number of responses needed and wake the requestor if
-      //  we're done
       {
-        AutoLock<> al(hip_module_singleton->hipipc_mutex);
-        int prev = hip_module_singleton->hipipc_responses_needed.fetch_sub(1);
-        if(prev == 1)
-          hip_module_singleton->hipipc_condvar.broadcast();
+        AutoLock<> al(module->hipipc_mutex);
+        module->hipipc_pending_responses.remove(sender);
+        if(module->hipipc_pending_responses.empty())
+          module->hipipc_condvar.broadcast();
       }
     }
 
     ActiveMessageHandlerReg<HipIpcResponse> hip_ipc_response_handler;
-
-    ////////////////////////////////////////////////////////////////////////
-    //
-    // struct HipIpcRelease
-
-    /*static*/ void HipIpcRelease::handle_message(NodeID sender,
-                                                  const HipIpcRelease &args,
-                                                  const void *data, size_t datalen)
-    {
-      assert(hip_module_singleton);
-
-      // no actual work to do - we're just waiting until all of our peers
-      //  have released ipc mappings before we continue
-      {
-        AutoLock<> al(hip_module_singleton->hipipc_mutex);
-        int prev = hip_module_singleton->hipipc_releases_needed.fetch_sub(1);
-        if(prev == 1)
-          hip_module_singleton->hipipc_condvar.broadcast();
-      }
-    }
-
-    ActiveMessageHandlerReg<HipIpcRelease> hip_ipc_release_handler;
 
     extern "C" {
     REALM_PUBLIC_API

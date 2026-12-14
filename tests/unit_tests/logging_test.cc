@@ -42,6 +42,20 @@ namespace Realm {
       std::vector<std::string> messages;
     };
 
+    // records each message and each flush, in the order they happen
+    class RecordingLoggerOutput : public LoggerOutputStream {
+    public:
+      virtual void log_msg(Logger::LoggingLevel level, const char *name,
+                           const char *msgdata, size_t msglen)
+      {
+        events.push_back(std::string(msgdata, msglen));
+      }
+
+      virtual void flush(void) { events.push_back("<flush>"); }
+
+      std::vector<std::string> events;
+    };
+
     class TestLogger : public Logger {
     public:
       TestLogger(const std::string &name, LoggerOutputStream *output)
@@ -51,6 +65,35 @@ namespace Realm {
         log_level = LEVEL_SPEW;
         add_stream(output, LEVEL_SPEW, false /*delete_when_done*/,
                    false /*flush_each_write*/);
+      }
+
+      // bypasses the compile-time level checks in Logger::print() and friends
+      void log(LoggingLevel level, const std::string &msg)
+      {
+        log_msg(level, msg.data(), msg.size());
+      }
+    };
+
+    // a logger that is left unconfigured, as every logger is before the
+    //  command line has been read
+    class UnconfiguredLogger : public Logger {
+    public:
+      UnconfiguredLogger(const std::string &name)
+        : Logger(name)
+      {}
+
+      bool is_configured(void) const { return configured; }
+
+      void log(LoggingLevel level, const std::string &msg)
+      {
+        log_msg(level, msg.data(), msg.size());
+      }
+
+      void finish_configuring(LoggerOutputStream *output)
+      {
+        add_stream(output, LEVEL_SPEW, false /*delete_when_done*/,
+                   false /*flush_each_write*/);
+        configure_done();
       }
     };
 
@@ -128,6 +171,53 @@ namespace Realm {
       }
 
       EXPECT_TRUE(output.messages.empty());
+    }
+
+    // abort() does not flush stdio buffers, so a fatal message left in a
+    //  buffered stream is lost if the process aborts right after logging it -
+    //  errors may be recoverable and repeated, so they are not flushed
+    TEST(LoggerFlushTest, FatalFlushesAfterWriting)
+    {
+      RecordingLoggerOutput output;
+      TestLogger logger("flush_on_fatal", &output);
+
+      logger.log(Logger::LEVEL_INFO, "info");
+      logger.log(Logger::LEVEL_PRINT, "print");
+      logger.log(Logger::LEVEL_WARNING, "warning");
+      logger.log(Logger::LEVEL_ERROR, "error");
+      logger.log(Logger::LEVEL_FATAL, "fatal");
+
+      const std::vector<std::string> expected = {"info",  "print", "warning",
+                                                 "error", "fatal", "<flush>"};
+      EXPECT_EQ(output.events, expected);
+    }
+
+    // before the command line is read, a logger's messages wait in memory, where
+    //  an abort would lose them, so errors must be written out at once
+    TEST(LoggerUnconfiguredTest, ErrorsGoToStderrAtOnce)
+    {
+      UnconfiguredLogger logger("unconfigured_errors");
+      if(logger.is_configured())
+        GTEST_SKIP() << "the logger command line was already read in this process";
+
+      testing::internal::CaptureStderr();
+      logger.log(Logger::LEVEL_WARNING, "delayed warning");
+      logger.log(Logger::LEVEL_ERROR, "early error");
+      logger.log(Logger::LEVEL_FATAL, "early fatal");
+      const std::string err = testing::internal::GetCapturedStderr();
+
+      EXPECT_NE(err.find("{unconfigured_errors}: early error\n"), std::string::npos)
+          << err;
+      EXPECT_NE(err.find("{unconfigured_errors}: early fatal\n"), std::string::npos)
+          << err;
+      EXPECT_EQ(err.find("delayed warning"), std::string::npos) << err;
+
+      // the warning is still delayed until the logger is configured, and the
+      //  errors, already written, are not written a second time
+      RecordingLoggerOutput output;
+      logger.finish_configuring(&output);
+      const std::vector<std::string> expected = {"delayed warning"};
+      EXPECT_EQ(output.events, expected);
     }
 
   }; // anonymous namespace

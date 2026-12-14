@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Stanford University, NVIDIA Corporation
+ * Copyright 2026 Stanford University, NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -300,7 +300,7 @@ void top_level_task(const void *args, size_t arglen, const void *userdata, size_
                     task_end_times[i]);
     }
 
-    log_app.error() << "Exiting with errors.";
+    log_app.fatal() << "Exiting with errors.";
     exit(1);
   }
 
@@ -308,7 +308,7 @@ void top_level_task(const void *args, size_t arglen, const void *userdata, size_
   //  and verify it gets the same ID as the one we used above
   ProcessorGroup pgrp2 = ProcessorGroup::create_group(all_cpus);
   if(pgrp != pgrp2) {
-    log_app.error() << "processor group ID not reused? " << pgrp2 << " != " << pgrp;
+    log_app.fatal() << "processor group ID not reused? " << pgrp2 << " != " << pgrp;
     exit(1);
   }
   pgrp2.destroy();

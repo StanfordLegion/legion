@@ -285,6 +285,14 @@ if(UNIX AND NOT APPLE)
   endif()
 endif()
 
+# backtrace() (faults.cc): in libc on Linux and macOS, libexecinfo on FreeBSD.
+if(UNIX AND NOT REALM_ENABLE_CPPTRACE)
+  find_package(Backtrace)
+  if(Backtrace_LIBRARIES)
+    list(APPEND REALM_LIBRARIES ${Backtrace_LIBRARIES})
+  endif()
+endif()
+
 if(REALM_BUILD_DOCS)
   find_package(Doxygen REQUIRED)
 endif()
@@ -363,6 +371,10 @@ if(REALM_ENABLE_COVERAGE)
     )
   else()
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/CodeCoverage.cmake)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      # Concurrent tests must update GCC's coverage counters atomically.
+      string(APPEND COVERAGE_COMPILER_FLAGS " -fprofile-update=atomic")
+    endif()
   endif()
 endif()
 
@@ -801,6 +813,10 @@ if(REALM_ENABLE_GASNETEX)
       )
     endif()
     if(NOT REALM_ENABLE_GASNETEX_WRAPPER)
+      get_target_property(REALM_GASNET_PKGCONFIG_MODULE GASNet::GASNet GASNet_PKGCONFIG_MODULE)
+      if(NOT REALM_GASNET_PKGCONFIG_MODULE)
+        unset(REALM_GASNET_PKGCONFIG_MODULE)
+      endif()
       list(APPEND REALM_LIBRARIES GASNet::GASNet)
       list(APPEND REALM_STATIC_DEPENDS GASNet)
     endif()
@@ -913,7 +929,7 @@ if(REALM_USE_CUDA)
       ${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake
     VERBATIM
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    DEPENDS realm_cuda_fatbin
+    DEPENDS realm_cuda_fatbin $<TARGET_OBJECTS:realm_cuda_fatbin>
     COMMENT "Embedding binary objects realm_cuda_fatbin -> ${realm_fatbin_cc}"
   )
   add_custom_target(realm_cuda_fatbin_tgt DEPENDS "${realm_fatbin_cc}")
@@ -961,7 +977,7 @@ if(REALM_USE_HIP)
         -P ${PROJECT_SOURCE_DIR}/cmake/bin2c.cmake
     VERBATIM
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    DEPENDS realm_hip_fatbin
+    DEPENDS realm_hip_fatbin $<TARGET_OBJECTS:realm_hip_fatbin>
     COMMENT "Embedding binary objects realm_hip_fatbin -> ${realm_hip_fatbin_cc}"
   )
   add_custom_target(realm_hip_fatbin_tgt DEPENDS "${realm_hip_fatbin_cc}")

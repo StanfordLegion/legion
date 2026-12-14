@@ -38,7 +38,7 @@ Other notable low-level command line arguments are the following:
 |------------------------|--------------------------------------------------|
 | `-ll:gpus N`           | Associates the first N gpus to this application  |
 | `-cuda:skipgpus N`     | Number of gpus to skip between each chosen GPU   |
-| `-ll:gpu_ids x,y,z`    | Specifies the CUDA device ids of the GPUs to associate with the application |
+| `-ll:gpu_ids x,y,z`    | Specifies the CUDA device ids of the GPUs to associate with the application (each id at most once) |
 | `-ll:pin`              | Register local processor's memory to pin for DMA use |
 | `-cuda:hostreg N`      | Specify the amount of memory on local processors to pin for DMA use (default is 1GiB)  |
 | `-cuda:callbacks`      | Allow Realm managed fences to use cuStreamAddCallback instead of polling on cudaEvents |

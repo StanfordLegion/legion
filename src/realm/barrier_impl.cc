@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Stanford University, NVIDIA Corporation
+ * Copyright 2026 Stanford University, NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -154,7 +154,17 @@ namespace Realm {
                                                       const void *initial_value /*= 0*/,
                                                       size_t initial_value_size /*= 0*/)
   {
-    BarrierImpl *impl = get_runtime()->local_barrier_free_list->alloc_entry();
+    return create_barrier(get_runtime(), expected_arrivals, redopid, initial_value,
+                          initial_value_size);
+  }
+
+  /*static*/ BarrierImpl *BarrierImpl::create_barrier(RuntimeImpl *runtime_impl,
+                                                      unsigned expected_arrivals,
+                                                      ReductionOpID redopid,
+                                                      const void *initial_value /*= 0*/,
+                                                      size_t initial_value_size /*= 0*/)
+  {
+    BarrierImpl *impl = runtime_impl->local_barrier_free_list->alloc_entry();
     assert(impl);
     assert(ID(impl->me).is_barrier());
 
@@ -170,7 +180,7 @@ namespace Realm {
       impl->final_values.clear();
     } else {
       impl->redop_id = redopid; // keep the ID too so we can share it
-      impl->redop = get_runtime()->reduce_op_table.get(redopid, 0);
+      impl->redop = runtime_impl->reduce_op_table.get(redopid, 0);
       if(impl->redop == 0) {
         log_barrier.fatal() << "no reduction op registered for ID " << redopid;
         abort();
@@ -527,8 +537,8 @@ namespace Realm {
   {
     remote_subscribe_gens.clear();
     remote_trigger_gens.clear();
-    assert(get_runtime()->get_module_config("core")->get_property(
-               "barrier_broadcast_radix", broadcast_radix) == REALM_SUCCESS);
+    broadcast_radix =
+        get_runtime()->get_module_config<CoreModuleConfig>()->barrier_broadcast_radix;
   }
 
   BarrierImpl::BarrierImpl(BarrierCommunicator *_barrier_comm, int _broadcast_radix)

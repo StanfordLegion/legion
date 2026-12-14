@@ -21,6 +21,7 @@
 #include "realm/proc_impl.h"
 #include "realm/mem_impl.h"
 #include "realm/event_impl.h"
+#include "realm/barrier_impl.h"
 #include "realm/inst_impl.h"
 #include "realm/indexspace.h"
 #include "realm/mutex.h"
@@ -29,6 +30,8 @@
 #include "realm/cuda/cuda_access.h"
 #endif
 #include <cassert>
+#include <cstring>
+#include <limits>
 
 namespace Realm {
 
@@ -139,7 +142,71 @@ check_processor_kind_validity(realm_processor_kind_t kind)
   if(event == REALM_NO_EVENT) {
     return REALM_SUCCESS;
   }
+  Realm::ID id(event);
+  return (id.is_event() || id.is_barrier()) ? REALM_SUCCESS
+                                            : REALM_EVENT_ERROR_INVALID_EVENT;
+}
+
+[[nodiscard]] static inline realm_status_t
+check_event_node_validity(const Realm::RuntimeImpl *runtime_impl, realm_event_t event)
+{
+  if(event == REALM_NO_EVENT) {
+    return REALM_SUCCESS;
+  }
+  Realm::ID id(event);
+  if(id.is_event()) {
+    if(runtime_impl->nodes == nullptr ||
+       id.event_creator_node() >= runtime_impl->num_nodes) {
+      return REALM_EVENT_ERROR_INVALID_EVENT;
+    }
+    return REALM_SUCCESS;
+  }
+  if(id.is_barrier()) {
+    if(runtime_impl->nodes == nullptr ||
+       id.barrier_creator_node() >= runtime_impl->num_nodes) {
+      return REALM_EVENT_ERROR_INVALID_EVENT;
+    }
+    return REALM_SUCCESS;
+  }
+  return REALM_EVENT_ERROR_INVALID_EVENT;
+}
+
+[[nodiscard]] static inline realm_status_t
+check_user_event_validity(realm_user_event_t event)
+{
+  if(event == REALM_NO_USER_EVENT) {
+    return REALM_SUCCESS;
+  }
   return Realm::ID(event).is_event() ? REALM_SUCCESS : REALM_EVENT_ERROR_INVALID_EVENT;
+}
+
+[[nodiscard]] static inline realm_status_t check_barrier_validity(realm_barrier_t barrier)
+{
+  if(barrier.id == REALM_NO_EVENT) {
+    return REALM_BARRIER_ERROR_INVALID_BARRIER;
+  }
+  return Realm::ID(barrier.id).is_barrier() ? REALM_SUCCESS
+                                            : REALM_BARRIER_ERROR_INVALID_BARRIER;
+}
+
+[[nodiscard]] static inline realm_status_t
+get_barrier_impl_checked(Realm::RuntimeImpl *runtime_impl, realm_barrier_t barrier,
+                         Realm::BarrierImpl *&impl)
+{
+  realm_status_t status = check_barrier_validity(barrier);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  Realm::ID id(barrier.id);
+  if(runtime_impl->nodes == nullptr ||
+     id.barrier_creator_node() >= runtime_impl->num_nodes) {
+    return REALM_BARRIER_ERROR_INVALID_BARRIER;
+  }
+  impl = runtime_impl->get_barrier_impl(Realm::Event(barrier.id));
+  if(impl == nullptr) {
+    return REALM_BARRIER_ERROR_INVALID_BARRIER;
+  }
+  return REALM_SUCCESS;
 }
 
 [[nodiscard]] static inline realm_status_t check_memory_validity(realm_memory_t mem)
@@ -638,6 +705,9 @@ realm_processor_query_restrict_to_address_space(realm_processor_query_t query,
 realm_processor_query_next(Realm::ProcessorQueryImpl *query_impl, Realm::Processor after)
 {
   Realm::Processor proc;
+  if(!after.exists()) {
+    return Realm::Processor::NO_PROC; // nothing follows "no processor" on either path
+  }
   if(Realm::Config::use_machine_query_cache) {
     proc = query_impl->cache_next(after);
   } else {
@@ -789,6 +859,9 @@ realm_status_t realm_memory_query_restrict_by_capacity(realm_memory_query_t quer
 realm_memory_query_next(Realm::MemoryQueryImpl *query_impl, Realm::Memory after)
 {
   Realm::Memory m;
+  if(!after.exists()) {
+    return Realm::Memory::NO_MEMORY; // see realm_processor_query_next
+  }
   if(Realm::Config::use_machine_query_cache) {
     m = query_impl->cache_next(after);
   } else {
@@ -833,7 +906,7 @@ realm_status_t realm_event_wait(realm_runtime_t runtime, realm_event_t event,
     return status;
   }
 
-  status = check_event_validity(event);
+  status = check_event_node_validity(runtime_impl, event);
   if(status != REALM_SUCCESS) {
     return status;
   }
@@ -874,6 +947,12 @@ realm_status_t realm_event_merge(realm_runtime_t runtime, const realm_event_t *w
   if(wait_for == nullptr || event == nullptr) {
     return REALM_EVENT_ERROR_INVALID_EVENT;
   }
+  for(size_t i = 0; i < num_events; i++) {
+    status = check_event_validity(wait_for[i]);
+    if(status != REALM_SUCCESS) {
+      return status;
+    }
+  }
   Realm::Event *event_array =
       const_cast<Realm::Event *>(reinterpret_cast<const Realm::Event *>(wait_for));
   *event = Realm::GenEventImpl::merge_events(
@@ -889,7 +968,7 @@ realm_status_t realm_event_has_triggered(realm_runtime_t runtime, realm_event_t 
   if(status != REALM_SUCCESS) {
     return status;
   }
-  status = check_event_validity(event);
+  status = check_event_node_validity(runtime_impl, event);
   if(status != REALM_SUCCESS) {
     return status;
   }
@@ -913,6 +992,29 @@ realm_status_t realm_event_has_triggered(realm_runtime_t runtime, realm_event_t 
   if(poisoned != nullptr) {
     *poisoned = poisoned_cxx ? 1 : 0;
   }
+  return REALM_SUCCESS;
+}
+
+realm_status_t realm_event_subscribe(realm_runtime_t runtime, realm_event_t event)
+{
+  Realm::RuntimeImpl *runtime_impl = nullptr;
+  realm_status_t status = check_runtime_validity_and_assign(runtime, runtime_impl);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  status = check_event_node_validity(runtime_impl, event);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  // early out - NO_EVENT and local generational events never require subscription
+  if(event == REALM_NO_EVENT || (Realm::ID(event).is_event() &&
+                                 (Realm::NodeID(Realm::ID(event).event_creator_node()) ==
+                                  Realm::Network::my_node_id))) {
+    return REALM_SUCCESS;
+  }
+
+  Realm::EventImpl *event_impl = runtime_impl->get_event_impl(Realm::Event(event));
+  event_impl->subscribe(Realm::ID(event).event_generation());
   return REALM_SUCCESS;
 }
 
@@ -945,11 +1047,282 @@ realm_status_t realm_user_event_trigger(realm_runtime_t runtime, realm_user_even
   if(status != REALM_SUCCESS) {
     return status;
   }
-  status = check_event_validity(event);
+  status = check_user_event_validity(event);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  status = check_event_validity(wait_on);
   if(status != REALM_SUCCESS) {
     return status;
   }
   Realm::UserEvent(event).trigger(Realm::Event(wait_on), ignore_faults != 0);
+  return REALM_SUCCESS;
+}
+
+/* Barrier API */
+
+realm_status_t realm_barrier_create(realm_runtime_t runtime, unsigned expected_arrivals,
+                                    realm_reduction_op_id_t redop_id,
+                                    const void *initial_value, size_t initial_value_size,
+                                    realm_barrier_t *barrier)
+{
+  Realm::RuntimeImpl *runtime_impl = nullptr;
+  realm_status_t status = check_runtime_validity_and_assign(runtime, runtime_impl);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  if(barrier == nullptr) {
+    return REALM_BARRIER_ERROR_INVALID_BARRIER;
+  }
+  if(expected_arrivals == 0) {
+    return REALM_BARRIER_ERROR_INVALID_ARRIVAL_COUNT;
+  }
+  if(redop_id == 0) {
+    if(initial_value != nullptr || initial_value_size != 0) {
+      return REALM_BARRIER_ERROR_INVALID_REDUCTION;
+    }
+  } else {
+    const Realm::ReductionOpUntyped *redop =
+        runtime_impl->reduce_op_table.get(redop_id, nullptr);
+    if(redop == nullptr || initial_value == nullptr ||
+       initial_value_size != redop->sizeof_lhs) {
+      return REALM_BARRIER_ERROR_INVALID_REDUCTION;
+    }
+  }
+  if(runtime_impl->local_barrier_free_list == nullptr) {
+    return REALM_RUNTIME_ERROR_NOT_INITIALIZED;
+  }
+
+  Realm::BarrierImpl *impl = Realm::BarrierImpl::create_barrier(
+      runtime_impl, expected_arrivals, redop_id, initial_value, initial_value_size);
+  Realm::Barrier b = impl->current_barrier();
+  barrier->id = b.id;
+  barrier->timestamp = b.timestamp;
+  return REALM_SUCCESS;
+}
+
+realm_status_t realm_barrier_destroy(realm_runtime_t runtime, realm_barrier_t barrier)
+{
+  Realm::RuntimeImpl *runtime_impl = nullptr;
+  realm_status_t status = check_runtime_validity_and_assign(runtime, runtime_impl);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  status = check_barrier_validity(barrier);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  if(runtime_impl->nodes == nullptr ||
+     Realm::ID(barrier.id).barrier_creator_node() >= runtime_impl->num_nodes) {
+    return REALM_BARRIER_ERROR_INVALID_BARRIER;
+  }
+
+  Realm::Barrier b_cxx;
+  b_cxx.id = barrier.id;
+  b_cxx.timestamp = barrier.timestamp;
+  b_cxx.destroy_barrier();
+  return REALM_SUCCESS;
+}
+
+realm_status_t realm_barrier_advance(realm_runtime_t runtime, realm_barrier_t barrier,
+                                     realm_barrier_t *next_barrier)
+{
+  Realm::RuntimeImpl *runtime_impl = nullptr;
+  realm_status_t status = check_runtime_validity_and_assign(runtime, runtime_impl);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  status = check_barrier_validity(barrier);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  if(next_barrier == nullptr) {
+    return REALM_BARRIER_ERROR_INVALID_BARRIER;
+  }
+
+  Realm::Barrier b_cxx;
+  b_cxx.id = barrier.id;
+  b_cxx.timestamp = barrier.timestamp;
+  Realm::Barrier next_cxx = b_cxx.advance_barrier();
+  next_barrier->id = next_cxx.id;
+  next_barrier->timestamp = next_cxx.timestamp;
+  return REALM_SUCCESS;
+}
+
+realm_status_t realm_barrier_get_previous_phase(realm_runtime_t runtime,
+                                                realm_barrier_t barrier,
+                                                realm_barrier_t *prev_barrier)
+{
+  Realm::RuntimeImpl *runtime_impl = nullptr;
+  realm_status_t status = check_runtime_validity_and_assign(runtime, runtime_impl);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  status = check_barrier_validity(barrier);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  if(prev_barrier == nullptr) {
+    return REALM_BARRIER_ERROR_INVALID_BARRIER;
+  }
+
+  Realm::Barrier b_cxx;
+  b_cxx.id = barrier.id;
+  b_cxx.timestamp = barrier.timestamp;
+  Realm::Barrier prev_cxx = b_cxx.get_previous_phase();
+  prev_barrier->id = prev_cxx.id;
+  prev_barrier->timestamp = prev_cxx.timestamp;
+  return REALM_SUCCESS;
+}
+
+realm_status_t realm_barrier_alter_arrival_count(realm_runtime_t runtime,
+                                                 realm_barrier_t barrier, int delta,
+                                                 realm_barrier_t *new_barrier)
+{
+  Realm::RuntimeImpl *runtime_impl = nullptr;
+  realm_status_t status = check_runtime_validity_and_assign(runtime, runtime_impl);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  if(new_barrier == nullptr) {
+    return REALM_BARRIER_ERROR_INVALID_BARRIER;
+  }
+  Realm::BarrierImpl *impl = nullptr;
+  status = get_barrier_impl_checked(runtime_impl, barrier, impl);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+
+  // a no-op alteration changes nothing and preserves the input handle
+  if(delta == 0) {
+    *new_barrier = barrier;
+    return REALM_SUCCESS;
+  }
+
+  Realm::EventImpl::gen_t gen = Realm::ID(barrier.id).barrier_generation();
+  if(gen == 0) {
+    return REALM_BARRIER_ERROR_INVALID_BARRIER;
+  }
+
+  if(delta > 0) {
+    Realm::Barrier::timestamp_t ts =
+        Realm::BarrierImpl::barrier_adjustment_timestamp.fetch_add(1);
+    impl->adjust_arrival(gen, delta, ts, Realm::Event::NO_EVENT,
+                         Realm::Network::my_node_id, false /*!forwarded*/, nullptr, 0,
+                         Realm::TimeLimit::responsive());
+    new_barrier->id = barrier.id;
+    new_barrier->timestamp = ts;
+  } else {
+    impl->adjust_arrival(gen, delta, barrier.timestamp, Realm::Event::NO_EVENT,
+                         Realm::Network::my_node_id, false /*!forwarded*/, nullptr, 0,
+                         Realm::TimeLimit::responsive());
+    *new_barrier = barrier;
+  }
+  return REALM_SUCCESS;
+}
+
+realm_status_t realm_barrier_arrive(realm_runtime_t runtime, realm_barrier_t barrier,
+                                    unsigned count, realm_event_t wait_on,
+                                    const void *reduce_value, size_t reduce_value_size)
+{
+  Realm::RuntimeImpl *runtime_impl = nullptr;
+  realm_status_t status = check_runtime_validity_and_assign(runtime, runtime_impl);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  Realm::BarrierImpl *impl = nullptr;
+  status = get_barrier_impl_checked(runtime_impl, barrier, impl);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  status = check_event_node_validity(runtime_impl, wait_on);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  if(reduce_value_size > 0 && reduce_value == nullptr) {
+    return REALM_BARRIER_ERROR_INVALID_REDUCTION;
+  }
+
+  Realm::EventImpl::gen_t gen = Realm::ID(barrier.id).barrier_generation();
+  if(gen == 0) {
+    return REALM_BARRIER_ERROR_INVALID_BARRIER;
+  }
+
+  if(count == 0) {
+    if(log_realm_c.want_warning()) {
+      log_realm_c.warning()
+          << "ignoring barrier arrive with a count of zero: " << std::hex << barrier.id
+          << std::dec
+          << " (it satisfies no arrival; any precondition and reduction value are"
+          << " discarded)";
+    }
+    return REALM_SUCCESS;
+  }
+
+  const unsigned max_delta = static_cast<unsigned>(std::numeric_limits<int>::max());
+  if(reduce_value_size > 0 && count > max_delta) {
+    return REALM_BARRIER_ERROR_INVALID_ARRIVAL_COUNT;
+  }
+  if(reduce_value_size > 0 && impl->owner == Realm::Network::my_node_id) {
+    if(impl->redop == nullptr || impl->redop->sizeof_rhs != reduce_value_size) {
+      return REALM_BARRIER_ERROR_INVALID_REDUCTION;
+    }
+  }
+
+  while(count > max_delta) {
+    impl->adjust_arrival(gen, -std::numeric_limits<int>::max(), barrier.timestamp,
+                         Realm::Event(wait_on), Realm::Network::my_node_id,
+                         false /*!forwarded*/, nullptr, 0,
+                         Realm::TimeLimit::responsive());
+    count -= max_delta;
+  }
+  impl->adjust_arrival(gen, -static_cast<int>(count), barrier.timestamp,
+                       Realm::Event(wait_on), Realm::Network::my_node_id,
+                       false /*!forwarded*/, reduce_value, reduce_value_size,
+                       Realm::TimeLimit::responsive());
+  return REALM_SUCCESS;
+}
+
+realm_status_t realm_barrier_get_result(realm_runtime_t runtime, realm_barrier_t barrier,
+                                        void *value, size_t value_size, int *ready)
+{
+  Realm::RuntimeImpl *runtime_impl = nullptr;
+  realm_status_t status = check_runtime_validity_and_assign(runtime, runtime_impl);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  Realm::BarrierImpl *impl = nullptr;
+  status = get_barrier_impl_checked(runtime_impl, barrier, impl);
+  if(status != REALM_SUCCESS) {
+    return status;
+  }
+  if(value == nullptr || value_size == 0 || ready == nullptr) {
+    return REALM_ERROR_INVALID_PARAMETER;
+  }
+  Realm::EventImpl::gen_t gen = Realm::ID(barrier.id).barrier_generation();
+  if(gen == 0) {
+    return REALM_BARRIER_ERROR_INVALID_BARRIER;
+  }
+
+  if(gen > impl->generation.load_acquire()) {
+    *ready = 0;
+    return REALM_SUCCESS;
+  }
+
+  Realm::AutoLock<> al(impl->mutex);
+  if(impl->redop == nullptr || value_size != impl->redop->sizeof_lhs) {
+    return REALM_BARRIER_ERROR_INVALID_REDUCTION;
+  }
+  if(gen <= impl->first_generation) {
+    return REALM_BARRIER_ERROR_INVALID_BARRIER;
+  }
+  size_t rel_gen = gen - impl->first_generation;
+  if(rel_gen > impl->value_capacity) {
+    return REALM_BARRIER_ERROR_INVALID_REDUCTION;
+  }
+  std::memcpy(value, &impl->final_values[(rel_gen - 1) * impl->redop->sizeof_lhs],
+              impl->redop->sizeof_lhs);
+  *ready = 1;
   return REALM_SUCCESS;
 }
 

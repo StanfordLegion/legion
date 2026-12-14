@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Stanford University, NVIDIA Corporation
+ * Copyright 2026 Stanford University, NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -46,33 +46,21 @@ template <>
 __device__ void write_surface<1>(float f, cudaSurfaceObject_t s,
                                  int x, int y, int z)
 {
-#if CUDART_VERSION <= 8000
-  surf1Dwrite(f, s, x * sizeof(float));
-#else
   surf1Dwrite<float>(f, s, x * sizeof(float));
-#endif
 }
 
 template <>
 __device__ void write_surface<2>(float f, cudaSurfaceObject_t s,
                                  int x, int y, int z)
 {
-#if CUDART_VERSION <= 8000
-  surf2Dwrite(f, s, x * sizeof(float), y);
-#else
   surf2Dwrite<float>(f, s, x * sizeof(float), y);
-#endif
 }
 
 template <>
 __device__ void write_surface<3>(float f, cudaSurfaceObject_t s,
                                  int x, int y, int z)
 {
-#if CUDART_VERSION <= 8000
-  surf3Dwrite(f, s, x * sizeof(float), y, z);
-#else
   surf3Dwrite<float>(f, s, x * sizeof(float), y, z);
-#endif
 }
 
 template <int N, typename T>
