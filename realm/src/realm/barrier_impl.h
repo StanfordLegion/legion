@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Stanford University, NVIDIA Corporation
+ * Copyright 2026 Stanford University, NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -97,6 +97,8 @@ namespace Realm {
   };
 #endif
 
+  class RuntimeImpl;
+
   class BarrierImpl : public EventImpl {
   public:
     static const ID::ID_Types ID_TYPE = ID::ID_BARRIER;
@@ -122,6 +124,10 @@ namespace Realm {
     Barrier make_barrier(gen_t gen, Barrier::timestamp_t timestamp = 0) const;
 
     static BarrierImpl *create_barrier(unsigned expected_arrivals, ReductionOpID redopid,
+                                       const void *initial_value = 0,
+                                       size_t initial_value_size = 0);
+    static BarrierImpl *create_barrier(RuntimeImpl *runtime_impl,
+                                       unsigned expected_arrivals, ReductionOpID redopid,
                                        const void *initial_value = 0,
                                        size_t initial_value_size = 0);
 

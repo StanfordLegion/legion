@@ -36,10 +36,25 @@ namespace Realm {
     }
 
     received_chunks[chunk_id].resize(size);
-    std::memcpy(received_chunks[chunk_id].data(), data, size);
+    if(size > 0) {
+      std::memcpy(received_chunks[chunk_id].data(), data, size);
+    }
     received_flags[chunk_id] = true;
     received_count++;
     total_size += size;
+    return true;
+  }
+
+  bool FragmentedMessage::add_chunk(uint32_t chunk_id, std::vector<char> &&data)
+  {
+    if(chunk_id >= total_chunks || received_flags[chunk_id]) {
+      return false;
+    }
+
+    total_size += data.size();
+    received_chunks[chunk_id] = std::move(data);
+    received_flags[chunk_id] = true;
+    received_count++;
     return true;
   }
 
@@ -64,5 +79,17 @@ namespace Realm {
     }
 
     return message;
+  }
+
+  void FragmentedMessage::reassemble(void *dst) const
+  {
+    assert(is_complete());
+    char *out = static_cast<char *>(dst);
+    for(const std::vector<char> &chunk : received_chunks) {
+      if(!chunk.empty()) {
+        std::memcpy(out, chunk.data(), chunk.size());
+        out += chunk.size();
+      }
+    }
   }
 } // namespace Realm

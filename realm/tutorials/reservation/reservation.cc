@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Stanford University, NVIDIA Corporation
+ * Copyright 2026 Stanford University, NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -176,7 +176,7 @@ void reader_task(const void *args, size_t arglen, const void *userdata, size_t u
         }
       } else {
         if(acc[it2.p] != expected) {
-          log_app.error("error result actual: %d, expected: %d\n", acc[it2.p], expected);
+          log_app.fatal("error result actual: %d, expected: %d\n", acc[it2.p], expected);
           assert(0);
         }
       }
@@ -283,7 +283,7 @@ void main_task(const void *args, size_t arglen, const void *userdata, size_t use
   for(IndexSpaceIterator<1> it(is); it.valid; it.step()) {
     for(PointInRectIterator<1> it2(it.rect); it2.valid; it2.step()) {
       if(acc[it2.p] != expected) {
-        log_app.error("error result actual: %d, expected: %d\n", acc[it2.p], expected);
+        log_app.fatal("error result actual: %d, expected: %d\n", acc[it2.p], expected);
         assert(0);
       }
     }

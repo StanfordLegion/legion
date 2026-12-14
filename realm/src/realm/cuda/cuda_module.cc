@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Stanford University, NVIDIA Corporation
+ * Copyright 2026 Stanford University, NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -1304,6 +1304,25 @@ namespace Realm {
       return device_to_device_streams[d2d_stream_index];
     }
 
+    GPUStream *GPU::get_next_h2d_stream()
+    {
+      unsigned k = (next_h2d_stream.fetch_add(1) % hd_streams_per_dir);
+      return host_to_device_streams[k];
+    }
+
+    GPUStream *GPU::get_next_d2h_stream()
+    {
+      unsigned k = (next_d2h_stream.fetch_add(1) % hd_streams_per_dir);
+      return device_to_host_streams[k];
+    }
+
+    GPUStream *GPU::get_next_p2p_stream(int target_index)
+    {
+      const unsigned tgt = static_cast<unsigned>(target_index);
+      unsigned k = (next_p2p_stream[tgt].fetch_add(1) % p2p_streams_per_peer);
+      return peer_to_peer_streams[(tgt * p2p_streams_per_peer) + k];
+    }
+
     static void launch_kernel(const Realm::Cuda::GPU::GPUFuncInfo &func_info,
                               void *params, size_t num_elems, GPUStream *stream)
     {
@@ -1338,6 +1357,7 @@ namespace Realm {
       size_t chunks = copy_info.extents[0] / elem_size;
       copy_info.tile_size = static_cast<size_t>(
           static_cast<size_t>(std::sqrt(func_info.occ_num_threads) / chunks) * chunks);
+      assert(copy_info.tile_size > 0); // see transpose_kernel_fits
       size_t shared_mem_bytes =
           (copy_info.tile_size * (copy_info.tile_size + 1)) * copy_info.extents[0];
 
@@ -1350,6 +1370,19 @@ namespace Realm {
       CHECK_CU(CUDA_DRIVER_FNPTR(cuLaunchKernel)(func_info.func, num_blocks, 1, 1,
                                                  num_threads, 1, 1, shared_mem_bytes,
                                                  stream->get_stream(), args, NULL));
+    }
+
+    bool GPU::transpose_kernel_fits(size_t row_bytes, size_t elem_size) const
+    {
+      // launch_transpose_kernel makes its square tiles a whole number of rows of
+      // row_bytes / elem_size elements wide, and no wider than the square root of the
+      // kernel's block size
+      size_t log_elem_size = std::min(static_cast<size_t>(ctz(elem_size)),
+                                      CUDA_MEMCPY_KERNEL_MAX2_LOG2_BYTES - 1);
+      const GPUFuncInfo &func_info = transpose_kernels[log_elem_size];
+      const size_t chunks = row_bytes / elem_size;
+      return (chunks > 0) &&
+             (static_cast<size_t>(std::sqrt(func_info.occ_num_threads) / chunks) > 0);
     }
 
     void GPU::launch_indirect_copy_kernel(void *copy_info, size_t dim, size_t addr_size,
@@ -1388,8 +1421,8 @@ namespace Realm {
     }
 
     void GPU::launch_batch_affine_kernel(void *copy_info, size_t dim, size_t elem_size,
-                                         size_t volume, bool mutlfield_optimized,
-                                         GPUStream *stream)
+                                         size_t volume, bool multifield_optimized,
+                                         GPUStream *stream, uint64_t max_blocks)
     {
       size_t log_elem_size = std::min(static_cast<size_t>(ctz(elem_size)),
                                       CUDA_MEMCPY_KERNEL_MAX2_LOG2_BYTES - 1);
@@ -1398,13 +1431,15 @@ namespace Realm {
       assert(dim <= REALM_MAX_DIM);
       assert(dim >= 1);
 
-      if(!mutlfield_optimized) {
-        GPUFuncInfo &func_info = batch_affine_kernels[dim - 1][log_elem_size];
-        launch_kernel(func_info, copy_info, volume, stream);
-      } else {
-        GPUFuncInfo &func_info = multi_batch_affine_kernels[dim - 1][log_elem_size];
-        launch_kernel(func_info, copy_info, volume, stream);
+      GPUFuncInfo func_info = multifield_optimized
+                                  ? multi_batch_affine_kernels[dim - 1][log_elem_size]
+                                  : batch_affine_kernels[dim - 1][log_elem_size];
+      // The kernel loops over the copy, so reducing the grid still covers every element.
+      if(max_blocks != 0) {
+        func_info.occ_num_blocks =
+            static_cast<int>(std::min<uint64_t>(func_info.occ_num_blocks, max_blocks));
       }
+      launch_kernel(func_info, copy_info, volume, stream);
     }
 
     const GPU::CudaIpcMapping *GPU::find_ipc_mapping(Memory mem) const
@@ -1989,7 +2024,7 @@ namespace Realm {
           // TODO: handle large alignments?
           ret = CUDA_DRIVER_FNPTR(cuMemAlloc)(&base, bytes);
           if((ret != CUDA_SUCCESS) && (ret != CUDA_ERROR_OUT_OF_MEMORY)) {
-            REPORT_CU_ERROR(Logger::LEVEL_ERROR, "cuMemAlloc", ret);
+            REPORT_CU_ERROR(Logger::LEVEL_FATAL, "cuMemAlloc", ret);
             abort();
           }
         }
@@ -2296,19 +2331,23 @@ namespace Realm {
 
       event_pool.init_pool();
 
-      host_to_device_stream = new GPUStream(this, worker);
-      device_to_host_stream = new GPUStream(this, worker);
+      hd_streams_per_dir = std::max(1u, module->config->cfg_hd_streams);
+      host_to_device_streams.resize(hd_streams_per_dir, nullptr);
+      device_to_host_streams.resize(hd_streams_per_dir, nullptr);
+      for(unsigned k = 0; k < hd_streams_per_dir; k++) {
+        host_to_device_streams[k] =
+            new GPUStream(this, worker, module->config->cfg_dma_stream_priority);
+        device_to_host_streams[k] =
+            new GPUStream(this, worker, module->config->cfg_dma_stream_priority);
+      }
 
-      CUdevice dev;
-      int numSMs;
-
-#if CUDA_VERSION >= 13000
-      CHECK_CU(CUDA_DRIVER_FNPTR(cuCtxGetDevice)(&dev, _context));
-#else
-      CHECK_CU(CUDA_DRIVER_FNPTR(cuCtxGetDevice)(&dev));
-#endif
-      CHECK_CU(CUDA_DRIVER_FNPTR(cuDeviceGetAttribute)(
-          &numSMs, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev));
+      if(module->config->cfg_host_copy_blocks_per_sm != 0) {
+        int num_sms = 0;
+        CHECK_CU(CUDA_DRIVER_FNPTR(cuDeviceGetAttribute)(
+            &num_sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, info->device));
+        host_copy_max_blocks =
+            static_cast<uint64_t>(module->config->cfg_host_copy_blocks_per_sm) * num_sms;
+      }
 
       CHECK_CU(CUDA_DRIVER_FNPTR(cuModuleLoadDataEx)(&device_module, realm_fatbin, 0,
                                                      NULL, NULL));
@@ -2330,8 +2369,6 @@ namespace Realm {
             &func_info.occ_num_blocks, &func_info.occ_num_threads, func_info.func,
             blocksize_to_sharedmem, 0, 0));
 
-        // func_info.occ_num_blocks *=
-        //  numSMs; // Fill up the GPU with the number of blocks if possible
         transpose_kernels[log_bit_sz] = func_info;
 
         for(unsigned int d = 1; d <= CUDA_MAX_DIM; d++) {
@@ -2394,15 +2431,24 @@ namespace Realm {
       device_to_device_streams.resize(module->config->cfg_d2d_streams, 0);
       for(unsigned i = 0; i < module->config->cfg_d2d_streams; i++) {
         device_to_device_streams[i] =
-            new GPUStream(this, worker, module->config->cfg_d2d_stream_priority);
+            new GPUStream(this, worker, module->config->cfg_dma_stream_priority);
       }
 
-      // Create a peer_to_peer stream for all our known devices.  This will isolate the
-      // DMA requests for each GPU
-      peer_to_peer_streams.resize(module->gpu_info.size(), nullptr);
+      // Create peer_to_peer streams for all our known devices.  This isolates the DMA
+      // requests for each GPU from one another; cfg_p2p_streams of them per peer also
+      // lets concurrent copies to the SAME peer overlap rather than serialising behind
+      // whatever is already queued.  Clamped to >=1 so the round-robin modulo in
+      // get_next_p2p_stream cannot divide by zero.
+      p2p_streams_per_peer = std::max(1u, module->config->cfg_p2p_streams);
+      peer_to_peer_streams.resize(module->gpu_info.size() * p2p_streams_per_peer,
+                                  nullptr);
+      next_p2p_stream.resize(module->gpu_info.size(), atomic<unsigned>(0));
       for(const GPUInfo *gpu_info : module->gpu_info) {
         if(gpu_info->index != info->index) {
-          peer_to_peer_streams[gpu_info->index] = new GPUStream(this, worker);
+          for(unsigned k = 0; k < p2p_streams_per_peer; k++) {
+            peer_to_peer_streams[(gpu_info->index * p2p_streams_per_peer) + k] =
+                new GPUStream(this, worker, module->config->cfg_dma_stream_priority);
+          }
         }
       }
 
@@ -2429,13 +2475,14 @@ namespace Realm {
       event_pool.empty_pool();
 
       // destroy streams
-      delete host_to_device_stream;
-      delete device_to_host_stream;
+      delete_container_contents(host_to_device_streams);
+      delete_container_contents(device_to_host_streams);
 
       delete_container_contents(device_to_device_streams);
 
       delete_container_contents(peer_to_peer_streams);
-      delete_container_contents(cudaipc_streams);
+      for(auto &peer : cudaipc_streams)
+        delete_container_contents(peer.second.streams);
       delete_container_contents(task_streams);
 
       if(fb_dmem) {
@@ -2552,7 +2599,7 @@ namespace Realm {
 
           CUresult ret = CUDA_DRIVER_FNPTR(cuCtxEnablePeerAccess)(peer_gpu->context, 0);
           if((ret != CUDA_SUCCESS) && (ret != CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED)) {
-            REPORT_CU_ERROR(Logger::LEVEL_ERROR,
+            REPORT_CU_ERROR(Logger::LEVEL_FATAL,
                             "cuCtxEnablePeerAccess(peer_gpu->context, 0)", ret);
             abort();
           }
@@ -2603,7 +2650,6 @@ namespace Realm {
       GPUAllocation *alloc = nullptr;
       // The total fb size requested to allocate
       // TODO: consider padding these sizes to 2MiB alignment
-#if CUDA_VERSION >= 11050
       int mmap_supported = 0, mmap_supports_rdma = 0, rdma_supported = 0;
 
       CUDA_DRIVER_FNPTR(cuDeviceGetAttribute)
@@ -2640,7 +2686,6 @@ namespace Realm {
                                                /*peer_enabled=*/true);
         }
       }
-#endif
       if(alloc == nullptr) {
         alloc = GPUAllocation::allocate_dev(gpu, size, /*peer_enabled=*/true,
                                             /*shareable=*/true);
@@ -2765,24 +2810,6 @@ namespace Realm {
     //
     // class CudaModuleConfig
 
-    CudaModuleConfig::CudaModuleConfig(void)
-      : ModuleConfig("cuda")
-    {
-      config_map.insert({"gpu", &cfg_num_gpus});
-      config_map.insert({"zcmem", &cfg_zc_mem_size});
-      config_map.insert({"fbmem", &cfg_fb_mem_size});
-      config_map.insert({"ib_fbmem", &cfg_fb_ib_size});
-      config_map.insert({"ib_zcmem", &cfg_zc_ib_size});
-      config_map.insert({"uvmem", &cfg_uvm_mem_size});
-      config_map.insert({"use_dynamic_fb", &cfg_use_dynamic_fb});
-      config_map.insert({"dynfb_max_size", &cfg_dynfb_max_size});
-      config_map.insert({"task_streams", &cfg_task_streams});
-      config_map.insert({"d2d_streams", &cfg_d2d_streams});
-
-      resource_map.insert({"gpu", &res_num_gpus});
-      resource_map.insert({"fbmem", &res_min_fbmem_size});
-    }
-
     bool CudaModuleConfig::discover_resource(void)
     {
       CUresult ret = CUDA_DRIVER_FNPTR(cuInit)(0);
@@ -2808,7 +2835,7 @@ namespace Realm {
       return resource_discover_finished;
     }
 
-    void CudaModuleConfig::configure_from_cmdline(std::vector<std::string> &cmdline)
+    void CudaModuleConfig::parse_cmdline(std::vector<std::string> &cmdline)
     {
       assert(finish_configured == false);
       // first order of business - read command line parameters
@@ -2825,7 +2852,9 @@ namespace Realm {
           .add_option_string("-ll:gpu_ids", cfg_gpu_idxs)
           .add_option_int("-ll:streams", cfg_task_streams)
           .add_option_int("-ll:d2d_streams", cfg_d2d_streams)
-          .add_option_int("-ll:d2d_priority", cfg_d2d_stream_priority)
+          .add_option_int("-ll:p2p_streams", cfg_p2p_streams)
+          .add_option_int("-ll:hd_streams", cfg_hd_streams)
+          .add_option_int("-ll:dma_stream_priority", cfg_dma_stream_priority)
           .add_option_int("-ll:gpuworkthread", cfg_use_worker_threads)
           .add_option_int("-ll:gpuworker", cfg_use_shared_worker)
           .add_option_int("-ll:pin", cfg_pin_sysmem)
@@ -2840,13 +2869,12 @@ namespace Realm {
           .add_option_int("-cuda:lmemresize", cfg_lmem_resize_to_max)
           .add_option_int("-cuda:mtdma", cfg_multithread_dma)
           .add_option_int_units("-cuda:hostreg", cfg_hostreg_limit, 'm')
+          .add_option_int("-cuda:host_copy_blocks_per_sm", cfg_host_copy_blocks_per_sm)
           .add_option_int("-cuda:pageable_access", cfg_pageable_access)
           .add_option_int("-cuda:cupti", cfg_enable_cupti)
           .add_option_int("-cuda:ipc", cfg_use_cuda_ipc)
-          .add_option_bool("-cuda:validation", cfg_enable_cuhook);
-#ifdef REALM_USE_CUDART_HIJACK
-      cp.add_option_int("-cuda:nongpusync", Cuda::cudart_hijack_nongpu_sync);
-#endif
+          .add_option_bool("-cuda:validation", cfg_enable_cuhook)
+          .add_option_int("-cuda:nongpusync", cfg_hijack_nongpu_sync);
 
       bool ok = cp.parse_command_line(cmdline);
       if(!ok) {
@@ -2873,9 +2901,7 @@ namespace Realm {
       , zcmem(0)
       , uvm_base(0)
       , uvmmem(0)
-      , initialization_complete(false)
       , cudaipc_condvar(cudaipc_mutex)
-      , cudaipc_responses_received(0)
     {
       assert(!cuda_module_singleton);
       cuda_module_singleton = this;
@@ -2967,7 +2993,7 @@ namespace Realm {
       // Use the symbol we get from the dynamically loaded library
       cuGetProcAddress_fnptr = reinterpret_cast<decltype(cuGetProcAddress_fnptr)>(
           dlsym(libcuda, STRINGIFY(cuGetProcAddress)));
-#elif CUDA_VERSION >= 11030
+#else
       // Use the statically available symbol
       cuGetProcAddress_fnptr = &cuGetProcAddress;
 #endif
@@ -3075,7 +3101,62 @@ namespace Realm {
 
     /*static*/ ModuleConfig *CudaModule::create_module_config(RuntimeImpl *runtime)
     {
+      static constexpr ModuleConfig::Property properties[] = {
+          ModuleConfig::property<&CudaModuleConfig::cfg_num_gpus>("gpu"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_zc_mem_size>("zcmem"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_fb_mem_size>("fbmem"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_fb_ib_size>("ib_fbmem"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_zc_ib_size>("ib_zcmem"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_uvm_mem_size>("uvmem"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_use_dynamic_fb>("use_dynamic_fb"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_dynfb_max_size>("dynfb_max_size"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_task_streams>("task_streams"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_d2d_streams>("d2d_streams"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_p2p_streams>("p2p_streams"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_hd_streams>("hd_streams"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_host_copy_blocks_per_sm>(
+              "host_copy_blocks_per_sm"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_dma_stream_priority>(
+              "dma_stream_priority"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_use_worker_threads>(
+              "use_worker_threads"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_use_shared_worker>(
+              "use_shared_worker"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_pin_sysmem>("pin_sysmem"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_fences_use_callbacks>(
+              "fences_use_callbacks"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_suppress_hijack_warning>(
+              "suppress_hijack_warning"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_skip_gpu_count>("skip_gpu_count"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_skip_busy_gpus>("skip_busy_gpus"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_min_avail_mem>("min_avail_mem"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_task_legacy_sync>(
+              "task_legacy_sync"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_task_context_sync>(
+              "task_context_sync"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_max_ctxsync_threads>(
+              "max_ctxsync_threads"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_lmem_resize_to_max>(
+              "lmem_resize_to_max"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_multithread_dma>(
+              "multithread_dma"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_hostreg_limit>("hostreg_limit"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_use_cuda_ipc>("use_cuda_ipc"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_pageable_access>(
+              "pageable_access"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_enable_cupti>("enable_cupti"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_enable_cuhook>("enable_cuhook"),
+          ModuleConfig::property<&CudaModuleConfig::cfg_hijack_nongpu_sync>(
+              "hijack_nongpu_sync"),
+      };
+      static constexpr ModuleConfig::Property resources[] = {
+          ModuleConfig::property<CudaModuleConfig, &CudaModuleConfig::res_num_gpus>(
+              "gpu"),
+          ModuleConfig::property<CudaModuleConfig, &CudaModuleConfig::res_min_fbmem_size>(
+              "fbmem"),
+      };
       CudaModuleConfig *config = new CudaModuleConfig();
+      ModuleConfig::bind<CudaModuleConfig>(properties, resources);
       // load the cuda lib
       if(!resolve_cuda_api_fnptrs()) {
         // warning was printed in resolve function
@@ -3333,19 +3414,19 @@ namespace Realm {
 
     /*static*/ Module *CudaModule::create_module(RuntimeImpl *runtime)
     {
-      ModuleConfig *uncasted_config = runtime->get_module_config("cuda");
-      if(!uncasted_config) {
+      CudaModuleConfig *config = runtime->get_module_config<CudaModuleConfig>();
+      if(!config) {
         return nullptr;
       }
 
       CudaModule *m = new CudaModule(runtime);
-
-      CudaModuleConfig *config = checked_cast<CudaModuleConfig *>(uncasted_config);
-      assert(config != nullptr);
       assert(config->finish_configured);
       assert(m->name == config->get_name());
       assert(m->config == nullptr);
       m->config = config;
+#ifdef REALM_USE_CUDART_HIJACK
+      cudart_hijack_nongpu_sync = config->cfg_hijack_nongpu_sync;
+#endif
 
       // check if gpus have been requested
       bool init_required =
@@ -3397,8 +3478,6 @@ namespace Realm {
       {
         for(int i = 0; i < config->res_num_gpus; i++) {
           GPUInfo *info = new GPUInfo;
-          int attribute_value = 0;
-
           info->index = i;
           CHECK_CU(CUDA_DRIVER_FNPTR(cuDeviceGet)(&info->device, i));
           CHECK_CU(CUDA_DRIVER_FNPTR(cuDeviceGetName)(info->name, sizeof(info->name),
@@ -3416,21 +3495,21 @@ namespace Realm {
               &info->pci_deviceid, CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID, info->device));
           CHECK_CU(CUDA_DRIVER_FNPTR(cuDeviceGetAttribute)(
               &info->pci_domainid, CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID, info->device));
-          CUDA_DRIVER_FNPTR(cuDeviceGetAttribute)
-          (&attribute_value, CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM,
-           info->device);
-          info->host_gpu_same_va = !!attribute_value;
+          const auto optional_attribute = [&](CUdevice_attribute attribute) {
+            int value = 0;
+            return (CUDA_DRIVER_FNPTR(cuDeviceGetAttribute)(
+                        &value, attribute, info->device) == CUDA_SUCCESS) &&
+                   (value != 0);
+          };
+          info->host_gpu_same_va = optional_attribute(
+              CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM);
 #if CUDA_VERSION >= 12030
-          CUDA_DRIVER_FNPTR(cuDeviceGetAttribute)
-          (&attribute_value, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED,
-           info->device);
-#else
-          attribute_value = 0;
+          info->fabric_supported =
+              (m->cuda_api_version >= 12030) &&
+              optional_attribute(CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED);
 #endif
-          info->fabric_supported = !!attribute_value;
-          CUDA_DRIVER_FNPTR(cuDeviceGetAttribute)
-          (&attribute_value, CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS, info->device);
-          info->pageable_access_supported = !!attribute_value;
+          info->pageable_access_supported =
+              optional_attribute(CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS);
           // Assume x16 PCI-e 2.0 = 8000 MB/s, which is reasonable for most
           // systems
           info->pci_bandwidth = 8000;
@@ -3729,6 +3808,13 @@ namespace Realm {
                             << " >= " << gpu_info.size();
             abort();
           }
+          // each GPU processor must have a device of its own
+          if(std::find(fixed_indices.begin(), fixed_indices.end(), v) !=
+             fixed_indices.end()) {
+            log_gpu.fatal() << "duplicate cuda device id in device list: " << v
+                            << " (a device can be used by only one GPU processor)";
+            abort();
+          }
           fixed_indices.push_back(v);
           if(!*p)
             break;
@@ -3786,7 +3872,7 @@ namespace Realm {
               lmem_ok = false;
 
             if(!lmem_ok) {
-              REPORT_CU_ERROR(Logger::LEVEL_ERROR, "cuDevicePrimaryCtxSetFlags", res);
+              REPORT_CU_ERROR(Logger::LEVEL_FATAL, "cuDevicePrimaryCtxSetFlags", res);
               abort();
             }
           }
@@ -4071,6 +4157,20 @@ namespace Realm {
       }
     }
 
+    /*static*/ void CudaModule::configure_ipc_peers()
+    {
+      CudaModule *module = cuda_module_singleton;
+      const bool enabled =
+          module && module->config->cfg_use_cuda_ipc && !module->gpus.empty();
+      const bool fabric = enabled && std::any_of(module->gpus.begin(), module->gpus.end(),
+                                                 [](const GPU *gpu) {
+                                                   return gpu->info->fabric_supported;
+                                                 });
+      NodeSet peers = Network::find_ipc_peers(enabled, fabric);
+      if(enabled)
+        module->cudaipc_pending_peers.swap(peers);
+    }
+
     // create any DMA channels provided by the module (default == do nothing)
     void CudaModule::create_dma_channels(RuntimeImpl *runtime)
     {
@@ -4140,56 +4240,39 @@ namespace Realm {
         advise_cpu_memories_to_cpu(runtime->nodes[Network::my_node_id].ib_memories);
       }
 
-      // ask any ipc-able nodes to share handles with us
-      if(config->cfg_use_cuda_ipc && !gpus.empty()) {
-        NodeSet ipc_peers = Network::shared_peers;
-        // If this is a fabric enabled system, then we need to query all ranks in the
-        // system for mappings (assume all GPUs are fabric enabled)
-        if(gpus[0]->info->fabric_supported) {
-          ipc_peers = Network::all_peers;
-        }
+      // Until cudaipc_ready is published, only this thread accesses the peer set.
+      if(!cudaipc_pending_peers.empty()) {
+        const NodeSet &ipc_peers = cudaipc_pending_peers;
+        log_cudaipc.info() << "Sending cuda ipc handles to " << ipc_peers.size()
+                           << " peers";
+        const Node &n = runtime->nodes[Network::my_node_id];
+        std::vector<CudaIpcResponseEntry> entries;
+        enumerate_ipc_entries(entries, n.memories);
+        enumerate_ipc_entries(entries, n.ib_memories);
 
-        if(!ipc_peers.empty()) {
-          log_cudaipc.info() << "Sending cuda ipc handles to " << ipc_peers.size()
-                             << " peers";
-          const Node &n = get_runtime()->nodes[Network::my_node_id];
-          std::vector<CudaIpcResponseEntry> entries;
-          // Find all the memories that are exportable via CUDA-IPC
-          enumerate_ipc_entries(entries, n.memories);
-          enumerate_ipc_entries(entries, n.ib_memories);
-
-          // Broadcast all the IPC handles to all my peers
-          // TODO: this could be replaced with ipc_mailbox
-          size_t datalen = entries.size() * sizeof(entries[0]);
-          ActiveMessage<CudaIpcImportRequest> amsg(
-              ipc_peers,
-              ActiveMessage<CudaIpcImportRequest>::recommended_max_payload(
-                  ipc_peers, entries.data(), HOST_NAME_MAX + datalen, 1, datalen, true));
-#if !defined(REALM_IS_WINDOWS)
-          amsg->hostid = gethostid();
-          char hostname[HOST_NAME_MAX];
-          gethostname(hostname, sizeof(hostname));
-          amsg.add_payload(hostname, sizeof(hostname));
+        size_t datalen = entries.size() * sizeof(entries[0]);
+        ActiveMessage<CudaIpcImportRequest> amsg(
+            ipc_peers,
+            ActiveMessage<CudaIpcImportRequest>::recommended_max_payload(
+                ipc_peers, entries.data(), HOST_NAME_MAX + datalen, 1, datalen, true));
+#if !defined(REALM_ON_WINDOWS)
+        amsg->hostid = gethostid();
+        char hostname[HOST_NAME_MAX] = {};
+        gethostname(hostname, sizeof(hostname));
+        amsg.add_payload(hostname, sizeof(hostname));
 #endif
-          amsg->count = entries.size();
-          amsg.add_payload(entries.data(), datalen);
-          amsg.commit();
+        amsg->count = entries.size();
+        amsg.add_payload(entries.data(), datalen);
+        amsg.commit();
 
-          log_cudaipc.debug() << "Sent " << entries.size() << " IPC entries";
-
-          {
-            // Wait for all the ipc_peers to send their IPC handles back to us
-            AutoLock<> al(cudaipc_mutex);
-            log_cudaipc.debug() << "Waiting for cudaipc responses...";
-
-            cudaipc_responses_received.store_release(ipc_peers.size());
-            initialization_complete.store_release(true);
-            cudaipc_condvar.broadcast();
-            while(cuda_module_singleton->cudaipc_responses_received.load_acquire() != 0) {
-              cudaipc_condvar.wait();
-            }
-          }
-        }
+        log_cudaipc.debug() << "Sent " << entries.size() << " IPC entries";
+      }
+      {
+        AutoLock<> al(cudaipc_mutex);
+        cudaipc_ready = true;
+        cudaipc_condvar.broadcast();
+        while(!cudaipc_pending_peers.empty())
+          cudaipc_condvar.wait();
       }
 
       // now actually let each GPU make its channels
@@ -4435,22 +4518,20 @@ namespace Realm {
                                                          const void *data, size_t datalen)
     {
       const CudaIpcResponseEntry *entries = nullptr;
-      assert(cuda_module_singleton != nullptr);
-      bool allow_ipc = true;
+      CudaModule *module = cuda_module_singleton;
+      if(!module)
+        return;
+      bool allow_ipc = Network::shared_peers.contains(sender);
 
       log_cudaipc.debug() << "IPC request from " << sender;
 
       {
-        // Make sure initialization of the cuda module is complete before servicing the
-        // active message. This will always be skipped, except in the rare case the
-        // network module is initialized before the cuda module.
-        AutoLock<> al(cuda_module_singleton->cudaipc_mutex);
-        log_cudaipc.debug(
-            "Waiting for cuda module initialization before processing IPC request");
-        while(!cuda_module_singleton->initialization_complete.load_acquire()) {
-          cuda_module_singleton->cudaipc_condvar.wait();
-        }
-        log_cudaipc.debug("Module initialized, processing IPC request");
+        // A peer can send while this rank is still preparing local GPU mappings.
+        AutoLock<> al(module->cudaipc_mutex);
+        while(!module->cudaipc_ready)
+          module->cudaipc_condvar.wait();
+        if(!module->cudaipc_pending_peers.contains(sender))
+          return;
       }
 
       if(args.count == 0) {
@@ -4458,7 +4539,7 @@ namespace Realm {
         goto Done;
       }
 
-#if !defined(REALM_IS_WINDOWS)
+#if !defined(REALM_ON_WINDOWS)
       // If shared_peers_use_network_module == false, we can safely rely on
       //  the Network::shared_peers created by ipc mailbox. Otherwise,
       //  the shared_peers could be all_peers, therefore, we try to use
@@ -4467,7 +4548,7 @@ namespace Realm {
       //  that are not cuda ipc capable. This can lead to a failure when opening
       //  the ipc handle from another physical node, or it could succeed and we
       //  could end up getting corrupted results.
-      if(Realm::get_runtime()->shared_peers_use_network_module) {
+      if(allow_ipc && module->runtime->shared_peers_use_network_module) {
         char local_hostname[HOST_NAME_MAX] = {0};
         assert(datalen > sizeof(local_hostname));
         gethostname(local_hostname, sizeof(local_hostname));
@@ -4492,7 +4573,7 @@ namespace Realm {
       //    for each gpu: add an ipc mapping
       //  if type == ipc and allow IPC:
       //    for each gpu: open_ipc(), add an ipc mapping.
-      for(GPU *gpu : cuda_module_singleton->gpus) {
+      for(GPU *gpu : module->gpus) {
         for(size_t i = 0; i < args.count; i++) {
           const CudaIpcResponseEntry &entry = entries[i];
           GPU::CudaIpcMapping mapping;
@@ -4502,7 +4583,7 @@ namespace Realm {
           mapping.owner = sender;
           mapping.mem = entry.mem;
 
-          for(GPU *mapping_gpu : cuda_module_singleton->gpus) {
+          for(GPU *mapping_gpu : module->gpus) {
             if(memcmp(&mapping_gpu->info->uuid, &entries[i].src_gpu_uuid,
                       sizeof(mapping_gpu->info->uuid)) == 0) {
               mapping.src_gpu = mapping_gpu;
@@ -4519,7 +4600,8 @@ namespace Realm {
           case CUDA_IPC_RESPONSE_TYPE_FABRIC:
             // TODO(cperry): Seperate this out such that we can leverage the same VA
             // across all GPUs that can import this memory to reduce the import time cost
-            if((gpu->info->fabric_clique == entry.data.fabric.clique_id) &&
+            if(gpu->info->fabric_supported &&
+               (gpu->info->fabric_clique == entry.data.fabric.clique_id) &&
                (memcmp(gpu->info->fabric_uuid.bytes, entry.data.fabric.cluster_uuid.bytes,
                        sizeof(gpu->info->fabric_uuid.bytes)) == 0)) {
               alloc =
@@ -4535,7 +4617,7 @@ namespace Realm {
           }
 
           if(alloc != nullptr) {
-            AutoLock<> al(cuda_module_singleton->cudaipc_mutex);
+            AutoLock<> al(module->cudaipc_mutex);
 
             if(alloc->get_hptr() != nullptr) {
               gpu->pinned_sysmems.insert(entry.mem);
@@ -4544,13 +4626,21 @@ namespace Realm {
             mapping.local_base = alloc->get_dptr();
             mapping.address_offset = entry.base_ptr - alloc->get_dptr();
 
-            gpu->cudaipc_mappings.push_back(mapping);
-
-            // do we have a stream for this target?
-            if(gpu->cudaipc_streams.count(sender) == 0) {
+            // A rank can export several GPUs, and each GPU can export several
+            // memories (e.g. framebuffer and intermediate buffers). Isolate GPUs
+            // while sharing a counter and pool across one GPU's memory mappings.
+            GPU::IpcStreamKey key;
+            key.first = sender;
+            memcpy(key.second.data(), entry.src_gpu_uuid.bytes, key.second.size());
+            GPU::IpcStreamPool &pool = gpu->cudaipc_streams[key];
+            if(pool.streams.empty()) {
               AutoGPUContext ag(gpu);
-              gpu->cudaipc_streams[sender] = new GPUStream(gpu, gpu->worker);
+              for(unsigned k = 0; k < gpu->p2p_streams_per_peer; k++)
+                pool.streams.push_back(new GPUStream(
+                    gpu, gpu->worker, gpu->module->config->cfg_dma_stream_priority));
             }
+            mapping.stream_pool = &pool;
+            gpu->cudaipc_mappings.push_back(mapping);
           } else {
             log_cudaipc.info("Unable to import given memory from sender %u",
                              static_cast<unsigned>(sender));
@@ -4560,14 +4650,11 @@ namespace Realm {
 
     Done:
     {
-      // Count the number of peers that have been received and signal to continue
-      // initialization when all of them have been recieved.  This needs to be done for
-      // every message received in order to unblock module initialization
-      AutoLock<> al(cuda_module_singleton->cudaipc_mutex);
-      if((cuda_module_singleton->cudaipc_responses_received.fetch_sub_acqrel(1)) == 1) {
-        log_cudaipc.debug() << "Signalling completion!";
-        cuda_module_singleton->cudaipc_condvar.signal();
-      }
+      // Empty or unimportable announcements complete the exchange too.
+      AutoLock<> al(module->cudaipc_mutex);
+      module->cudaipc_pending_peers.remove(sender);
+      if(module->cudaipc_pending_peers.empty())
+        module->cudaipc_condvar.signal();
     }
     }
 
@@ -4579,10 +4666,8 @@ namespace Realm {
       , host_ptr(other.host_ptr)
       , size(other.size)
       , deleter(other.deleter)
-#if CUDA_VERSION >= 11000
       , mmap_handle(other.mmap_handle)
       , owns_va(other.owns_va)
-#endif
       , has_ipc_handle(other.has_ipc_handle)
       , ipc_handle(other.ipc_handle)
     {
@@ -4591,10 +4676,8 @@ namespace Realm {
       other.host_ptr = nullptr;
       other.size = 0;
       other.deleter = nullptr;
-#if CUDA_VERSION >= 11000
       other.mmap_handle = 0;
       other.owns_va = false;
-#endif
       other.has_ipc_handle = false;
     }
 
@@ -4610,10 +4693,8 @@ namespace Realm {
         host_ptr = other.host_ptr;
         size = other.size;
         deleter = other.deleter;
-#if CUDA_VERSION >= 11000
         mmap_handle = other.mmap_handle;
         owns_va = other.owns_va;
-#endif
         has_ipc_handle = other.has_ipc_handle;
         ipc_handle = other.ipc_handle;
 
@@ -4622,10 +4703,8 @@ namespace Realm {
         other.host_ptr = nullptr;
         other.size = 0;
         other.deleter = nullptr;
-#if CUDA_VERSION >= 11000
         other.mmap_handle = 0;
         other.owns_va = false;
-#endif
         other.has_ipc_handle = false;
       }
       return *this;
@@ -4641,7 +4720,6 @@ namespace Realm {
     OsHandle GPUAllocation::get_os_handle() const
     {
       OsHandle handle = Realm::INVALID_OS_HANDLE;
-#if CUDA_VERSION >= 11000
       if(mmap_handle != 0) {
         CUresult res = CUDA_SUCCESS;
 #if defined(REALM_ON_WINDOWS)
@@ -4655,7 +4733,6 @@ namespace Realm {
           REPORT_CU_ERROR(Logger::LEVEL_INFO, "cuMemExportToShareableHandle", res);
         }
       }
-#endif
       return handle;
     }
 
@@ -4725,7 +4802,6 @@ namespace Realm {
       return &gpu->add_allocation(std::move(alloc));
     }
 
-#if CUDA_VERSION >= 11000
     /*static*/ GPUAllocation *
     GPUAllocation::allocate_mmap(GPU *gpu, const CUmemAllocationProp &prop, size_t size,
                                  CUdeviceptr vaddr /*= 0*/, bool peer_enabled /*= true*/)
@@ -4755,7 +4831,6 @@ namespace Realm {
 
       return &gpu->add_allocation(std::move(alloc));
     }
-#endif
 
     /*static*/ GPUAllocation *GPUAllocation::allocate_host(GPU *gpu, size_t size,
                                                            bool peer_enabled /*= true*/,
@@ -4931,7 +5006,6 @@ namespace Realm {
                                                          size_t size,
                                                          bool peer_enabled /*= true*/)
     {
-#if CUDA_VERSION >= 11000
       GPUAllocation alloc;
       CUmemGenericAllocationHandle cuda_hdl;
       CUmemAllocationProp mem_prop{};
@@ -4960,11 +5034,6 @@ namespace Realm {
       alloc.mmap_handle = cuda_hdl;
 
       return &gpu->add_allocation(std::move(alloc));
-#else
-      // TODO Add in a path for supporting SharedMemoryInfo + cuMemHostRegister paths as a
-      // fallback
-      return nullptr;
-#endif
     }
 
 #if CUDA_VERSION >= 12030
@@ -5005,7 +5074,6 @@ namespace Realm {
     }
 #endif
 
-#if CUDA_VERSION >= 11000
     CUresult GPUAllocation::map_allocation(GPU *gpu, CUmemGenericAllocationHandle handle,
                                            size_t size, CUdeviceptr vaddr /*= 0*/,
                                            size_t offset /*= 0*/,
@@ -5099,7 +5167,6 @@ namespace Realm {
       // Round up size to the recommended granularity
       return (size + granularity - 1) & ~(granularity - 1);
     }
-#endif // CUDA_VERSION >= 11000
 
     /*static*/ void GPUAllocation::cuda_malloc_free(GPUAllocation &alloc)
     {
@@ -5136,7 +5203,6 @@ namespace Realm {
         alloc.dev_ptr = 0;
       }
     }
-#if CUDA_VERSION >= 11000
     /*static*/ void GPUAllocation::cuda_memmap_free(GPUAllocation &alloc)
     {
       if(alloc.mmap_handle != 0) {
@@ -5152,7 +5218,6 @@ namespace Realm {
         alloc.host_ptr = nullptr;
       }
     }
-#endif
 
   }; // namespace Cuda
 };   // namespace Realm

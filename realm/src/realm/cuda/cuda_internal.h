@@ -20,6 +20,7 @@
 
 #include "realm/cuda/cuda_module.h"
 
+#include <array>
 #include <memory>
 #include <unordered_map>
 #if !defined(CUDA_ENABLE_DEPRECATED)
@@ -47,23 +48,9 @@
 #include "realm/transfer/ib_memory.h"
 #include "realm/cuda/cuda_memcpy.h"
 
-#if CUDART_VERSION < 11000
-#define CHECK_CUDART(cmd)                                                                \
-  do {                                                                                   \
-    int ret = (int)(cmd);                                                                \
-    if(ret != 0) {                                                                       \
-      fprintf(stderr, "CUDART: %s = %d\n", #cmd, ret);                                   \
-      assert(0);                                                                         \
-      exit(1);                                                                           \
-    }                                                                                    \
-  } while(0)
-#else
 // Since CUDA TK11.0, runtime and driver error codes are 1:1 correlated
 #define CHECK_CUDART(cmd) CHECK_CU((CUresult)(cmd))
-#endif
 
-// Need CUDA 6.5 or later for good error reporting
-#if CUDA_VERSION >= 6050
 #define REPORT_CU_ERROR(level, cmd, ret)                                                 \
   do {                                                                                   \
     const char *name, *str;                                                              \
@@ -72,18 +59,12 @@
     log_gpu.newmsg(level) << __FILE__ << '(' << __LINE__ << "):" << cmd << " = " << ret  \
                           << '(' << name << "): " << str;                                \
   } while(0)
-#else
-#define REPORT_CU_ERROR(level, cmd, ret)                                                 \
-  do {                                                                                   \
-    log_gpu.newmsg(level) << __FILE__ << '(' << __LINE__ << "):" << cmd << " = " << ret  \
-  } while(0)
-#endif
 
 #define CHECK_CU(cmd)                                                                    \
   do {                                                                                   \
     CUresult ret = (cmd);                                                                \
     if(ret != CUDA_SUCCESS) {                                                            \
-      REPORT_CU_ERROR(Logger::LEVEL_ERROR, #cmd, ret);                                   \
+      REPORT_CU_ERROR(Logger::LEVEL_FATAL, #cmd, ret);                                   \
       abort();                                                                           \
     }                                                                                    \
   } while(0)
@@ -97,7 +78,7 @@
   do {                                                                                   \
     nvmlReturn_t ret = (cmd);                                                            \
     if(ret != NVML_SUCCESS) {                                                            \
-      REPORT_NVML_ERROR(Logger::LEVEL_ERROR, #cmd, ret);                                 \
+      REPORT_NVML_ERROR(Logger::LEVEL_FATAL, #cmd, ret);                                 \
       abort();                                                                           \
     }                                                                                    \
   } while(0)
@@ -115,7 +96,7 @@
   do {                                                                                   \
     CUptiResult ret = (cmd);                                                             \
     if(ret != CUPTI_SUCCESS) {                                                           \
-      REPORT_CUPTI_ERROR(Logger::LEVEL_ERROR, #cmd, ret);                                \
+      REPORT_CUPTI_ERROR(Logger::LEVEL_FATAL, #cmd, ret);                                \
       abort();                                                                           \
     }                                                                                    \
   } while(0)
@@ -412,14 +393,22 @@ namespace Realm {
       get_null_task_stream(void) const; // needed by librealm_kokkos.so
       GPUStream *get_next_task_stream(bool create = false);
       GPUStream *get_next_d2d_stream();
+      // Round-robins over the cfg_p2p_streams streams dedicated to `target_index`.
+      GPUStream *get_next_p2p_stream(int target_index);
+      // Round-robin over this GPU's host<->device stream pools (-ll:hd_streams).
+      GPUStream *get_next_h2d_stream();
+      GPUStream *get_next_d2h_stream();
 
       void launch_batch_affine_fill_kernel(void *fill_info, size_t dim, size_t elemSize,
                                            size_t volume, GPUStream *stream);
       void launch_batch_affine_kernel(void *copy_info, size_t dim, size_t elemSize,
-                                      size_t volume, bool multified_optimized,
-                                      GPUStream *stream);
+                                      size_t volume, bool multifield_optimized,
+                                      GPUStream *stream, uint64_t max_blocks);
       void launch_transpose_kernel(MemcpyTransposeInfo<size_t> &copy_info,
                                    size_t elemSize, GPUStream *stream);
+      // Whether launch_transpose_kernel can copy rows of row_bytes bytes in elements of
+      // elem_size bytes: a tile of the kernel must be at least one row wide.
+      bool transpose_kernel_fits(size_t row_bytes, size_t elem_size) const;
 
       void launch_indirect_copy_kernel(void *copy_info, size_t dim, size_t addr_size,
                                        size_t field_size, size_t volume,
@@ -478,6 +467,7 @@ namespace Realm {
       GPUFuncInfo fill_affine_large_kernels[REALM_MAX_DIM]
                                            [CUDA_MEMCPY_KERNEL_MAX2_LOG2_BYTES];
       GPUFuncInfo transpose_kernels[CUDA_MEMCPY_KERNEL_MAX2_LOG2_BYTES];
+      uint64_t host_copy_max_blocks = 0; // blocks per SM times this GPU's SM count
 
       CUdeviceptr fbmem_base = 0;
 
@@ -493,14 +483,32 @@ namespace Realm {
       std::set<Memory> peer_fbs;
 
       // streams for different copy types and a pile for actual tasks
-      GPUStream *host_to_device_stream = nullptr;
-      GPUStream *device_to_host_stream = nullptr;
+      // One pool per direction.  These were single streams until measurement showed a
+      // 256 KiB host->FB copy taking 56x longer when it queued behind bulk traffic on the
+      // same GPU, while identical traffic on OTHER GPUs' streams cost 2.7x -- the same
+      // head-of-line blocking the peer streams had.  hd_streams_per_dir is clamped to >=1
+      // so the round-robin modulo cannot divide by zero.
+      std::vector<GPUStream *> host_to_device_streams;
+      std::vector<GPUStream *> device_to_host_streams;
+      unsigned hd_streams_per_dir = 1; // == max(1, cfg_hd_streams), fixed at ctor
+      atomic<unsigned> next_h2d_stream = atomic<unsigned>(0);
+      atomic<unsigned> next_d2h_stream = atomic<unsigned>(0);
       GPUStream *device_to_device_stream = nullptr;
       std::vector<GPUStream *> device_to_device_streams;
-      std::vector<GPUStream *> peer_to_peer_streams; // indexed by target
+      // flat: [target_index * p2p_streams_per_peer + k].  Flat rather than nested so
+      // the single delete_container_contents() in the destructor still works; entries
+      // for this GPU itself stay null (deleting null is fine).
+      std::vector<GPUStream *> peer_to_peer_streams;
+      unsigned p2p_streams_per_peer = 1; // == max(1, cfg_p2p_streams), fixed at ctor
       std::vector<GPUStream *> task_streams;
       atomic<unsigned> next_task_stream = atomic<unsigned>(0);
       atomic<unsigned> next_d2d_stream = atomic<unsigned>(0);
+      // One rotation counter PER TARGET.  A single shared counter (as the d2d path
+      // uses, where there is only ever one target) would correlate with the target:
+      // with 2 streams and 2 active peers the counter alternates, so one peer would
+      // always land on stream 0 and the other always on stream 1 -- each peer would
+      // use exactly one stream and the extra streams would do nothing.
+      std::vector<atomic<unsigned>> next_p2p_stream;
       size_t cupti_activity_refcount = 0;
 
       GPUEventPool event_pool;
@@ -509,15 +517,30 @@ namespace Realm {
       //  in practice)
       int least_stream_priority, greatest_stream_priority;
 
+      // All imported memories from one remote GPU share a pool. The pool is
+      // constructed during IPC setup and remains stable until GPU shutdown.
+      struct IpcStreamPool {
+        std::vector<GPUStream *> streams;
+        atomic<unsigned> next_stream = atomic<unsigned>(0);
+
+        GPUStream *get_next_stream()
+        {
+          assert(!streams.empty());
+          return streams[next_stream.fetch_add(1) % streams.size()];
+        }
+      };
+      using IpcStreamKey = std::pair<NodeID, std::array<char, sizeof(CUuuid)>>;
+
       struct CudaIpcMapping {
         NodeID owner;
         GPU *src_gpu;
+        IpcStreamPool *stream_pool = nullptr;
         Memory mem;
         uintptr_t local_base;
         uintptr_t address_offset; // add to convert from original to local base
       };
       std::vector<CudaIpcMapping> cudaipc_mappings;
-      std::map<NodeID, GPUStream *> cudaipc_streams;
+      std::map<IpcStreamKey, IpcStreamPool> cudaipc_streams;
       Mutex alloc_mutex;
       const CudaIpcMapping *find_ipc_mapping(Memory mem) const;
 
@@ -1124,7 +1147,7 @@ namespace Realm {
     // active message for establishing cuda ipc mappings
     struct CudaIpcImportRequest {
       unsigned count = 0;
-#if !defined(REALM_IS_WINDOWS)
+#if !defined(REALM_ON_WINDOWS)
       long hostid = 0;
 #endif
       static void handle_message(NodeID sender, const CudaIpcImportRequest &args,
@@ -1229,7 +1252,6 @@ namespace Realm {
       /// @return The GPUAllocation, or nullptr if unsuccessful
       static GPUAllocation *allocate_dev(GPU *gpu, size_t size, bool peer_enabled = true,
                                          bool shareable = true);
-#if CUDA_VERSION >= 11000
       /// @brief Allocates memory based on the CUmemAllocationProp passed to it, and maps
       /// the memory according to the given vaddr or a newly retrieve vaddr if one is not
       /// provided.
@@ -1246,7 +1268,6 @@ namespace Realm {
       static GPUAllocation *allocate_mmap(GPU *gpu, const CUmemAllocationProp &prop,
                                           size_t size, CUdeviceptr vaddr = 0,
                                           bool peer_enabled = true);
-#endif
       /// @brief Allocate CPU-located memory for the given gpu with the given size and
       /// features
       /// @param gpu GPU this allocation is destined for and for which it's lifetime is
@@ -1317,14 +1338,12 @@ namespace Realm {
                               CUdeviceptr va = 0, size_t offset = 0,
                               bool peer_enabled = false, bool map_host = false);
 
-#if CUDA_VERSION >= 11000
       /// @brief Helper function to return the aligned size for the allocation given the
       /// prop.
       /// @param prop Properties of the memory for which to retrieve alignment for
       /// @param size Requested size of the allocation
       /// @return Aligned size of the request
       static size_t align_size(const CUmemAllocationProp &prop, size_t size);
-#endif
       // -- Deleters --
       typedef void (*DeleterCallback)(GPUAllocation &alloc);
 
@@ -1334,9 +1353,7 @@ namespace Realm {
       static void cuda_malloc_host_free(GPUAllocation &alloc);
       static void cuda_register_free(GPUAllocation &alloc);
       static void cuda_ipc_free(GPUAllocation &alloc);
-#if CUDA_VERSION >= 11000
       static void cuda_memmap_free(GPUAllocation &alloc);
-#endif
 
       // -- Members --
       /// Owning GPU.
@@ -1349,13 +1366,11 @@ namespace Realm {
       size_t size = 0;
       /// The chosen deleter strategy for the underlying allocation mechanism
       DeleterCallback deleter = nullptr;
-#if CUDA_VERSION >= 11000
       /// The generic allocation handle
       CUmemGenericAllocationHandle mmap_handle = 0;
       // True if VA needs to be released for cuMemMap'ed memory
       // or if the registered memory actually needs to be unregistered
       bool owns_va = true;
-#endif
       /// True if GPUAllocation::ipc_handle is a valid handle
       bool has_ipc_handle = false;
       /// The ipc_handle that can be used with cuIpc* APIs.
@@ -1365,11 +1380,6 @@ namespace Realm {
     // Define these APIs locally here if we know the definition isn't in cuda.h.  This
     // allows us to use this driver function even if it is unavailable to our current
     // toolkit
-
-#if CUDA_VERSION < 11030
-#define CU_GET_PROC_ADDRESS_DEFAULT 0
-    CUresult cuGetProcAddress(const char *, void **, int, int);
-#endif
 
 #if CUDA_VERSION < 12050
     CUresult cuCtxRecordEvent(CUcontext hctx, CUevent event);
@@ -1524,27 +1534,6 @@ namespace Realm {
 #define NVML_12_APIS(__op__) __op__(nvmlDeviceGetGpuFabricInfo)
 #else
 #define NVML_12_APIS(__op__)
-#endif
-
-#if CUDA_VERSION < 11040
-    // Define an NVML api that doesn't exist prior to CUDA Toolkit 11.5, but should
-    // exist in systems that require it that we need to support (we'll detect it's
-    // availability later)
-    //
-    // Although these are NVML apis, NVML_API_VERSION doesn't support any way to detect
-    // minor versioning, so we'll use the cuda header's versioning here, which should
-    // coincide with the versions we're looking for
-    typedef enum nvmlIntNvLinkDeviceType_enum
-    {
-      NVML_NVLINK_DEVICE_TYPE_GPU = 0x00,
-      NVML_NVLINK_DEVICE_TYPE_IBMNPU = 0x01,
-      NVML_NVLINK_DEVICE_TYPE_SWITCH = 0x02,
-      NVML_NVLINK_DEVICE_TYPE_UNKNOWN = 0xFF
-    } nvmlIntNvLinkDeviceType_t;
-
-    nvmlReturn_t
-    nvmlDeviceGetNvLinkRemoteDeviceType(nvmlDevice_t device, unsigned int link,
-                                        nvmlIntNvLinkDeviceType_t *pNvLinkDeviceType);
 #endif
 
 #define NVML_APIS(__op__)                                                                \

@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Stanford University, NVIDIA Corporation
+ * Copyright 2026 Stanford University, NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -285,13 +285,11 @@ namespace Realm {
       PFN_cudaLaunchKernel launch_fn =
           static_cast<PFN_cudaLaunchKernel>(cudaLaunchKernel);
       redop->cudaLaunchKernel_fn = reinterpret_cast<void *>(launch_fn);
-#if CUDART_VERSION >= 11000
       typedef cudaError_t (*PFN_cudaGetFuncBySymbol)(cudaFunction_t * functionPtr,
                                                      const void *symbolPtr);
       PFN_cudaGetFuncBySymbol symbol_fn =
           static_cast<PFN_cudaGetFuncBySymbol>(cudaGetFuncBySymbol);
       redop->cudaGetFuncBySymbol_fn = reinterpret_cast<void *>(symbol_fn);
-#endif
     }
 #endif
 

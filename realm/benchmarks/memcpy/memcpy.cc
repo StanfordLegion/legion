@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Stanford University, NVIDIA Corporation
+ * Copyright 2026 Stanford University, NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -561,7 +561,7 @@ static void bench_timing_task(const void *args, size_t arglen, const void *userd
   } else if(TestConfig::graph_type == 1) {
     test_factory = new ConcurrentDenseTestGraphFactory(memories, TestConfig::size);
   } else {
-    log_app.error("Unsupported graph type %d", TestConfig::graph_type);
+    log_app.fatal("Unsupported graph type %d", TestConfig::graph_type);
     assert(0);
   }
   std::vector<CopyOperation> graph;

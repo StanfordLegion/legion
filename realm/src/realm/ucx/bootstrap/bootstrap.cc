@@ -47,7 +47,7 @@ namespace Realm {
                                    *group, handle->pg_rank);
         // < and not <= because we don't care about null terminator
         if(max_key_size < key_size) {
-          log_ucp.error() << "Internal bootstrap error, key too large";
+          log_ucp.fatal() << "Internal bootstrap error, key too large";
           // Explode since this is our fault
           std::abort();
         }
@@ -66,7 +66,7 @@ namespace Realm {
           key_size =
               snprintf(key, max_key_size, "realm_bootstrap_key_%ld_%d", *group, rank);
           if(max_key_size < key_size) {
-            log_ucp.error() << "Internal bootstrap error, key too large";
+            log_ucp.fatal() << "Internal bootstrap error, key too large";
             // Explode since this is our fault
             std::abort();
           }
