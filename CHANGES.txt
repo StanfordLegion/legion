@@ -1,6 +1,16 @@
 This file lists the major changes as they appear in the stable branch.  No
 attempt is made to keep this list accurate for the master branch.
 
+Version 26.12.0 (December 21, 2026)
+ * Realm
+   - Update to Realm v26.12.1 (80b94639ee99c873cead8edf324a022993ff18ce)
+   - Fix support for HIP GPU direct RDMA in ROCm 6+
+   - Improve performance of machine query interface
+   - Tuning and fixes for the DMA system
+   - Module configuration is now exposed via API
+   - Substantial improvements to Realm GDB infrastructure
+   - Many bug fixes, including for locking and shutdown
+
 Version 26.09.1 (October 4, 2026)
  * Legion
     - Fixes a regression from the previous release
