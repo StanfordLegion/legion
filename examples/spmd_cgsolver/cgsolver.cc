@@ -605,7 +605,11 @@ void top_level_task(const Task *task,
 
     Rect<3> blk_space(Point<3>(0,0,0), blocks - Point<3>(1,1,1));
 
+    // Must epoch launches are deprecated but still exercised by this example
+    LEGION_DISABLE_DEPRECATED_WARNINGS
     MustEpochLauncher must;
+    LEGION_REENABLE_DEPRECATED_WARNINGS
+    must.silence_warnings = true;
 
 #define USE_SINGLE_TASK_LAUNCHES_IN_MUST_EPOCH
 #ifdef USE_SINGLE_TASK_LAUNCHES_IN_MUST_EPOCH
@@ -649,7 +653,9 @@ void top_level_task(const Task *task,
 
     log_app.info() << "launching spmd tasks";
 
+    LEGION_DISABLE_DEPRECATED_WARNINGS
     FutureMap fm = runtime->execute_must_epoch(ctx, must);
+    LEGION_REENABLE_DEPRECATED_WARNINGS
 
     log_app.info() << "waiting for spmd tasks";
 

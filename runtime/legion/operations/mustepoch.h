@@ -23,6 +23,9 @@
 #include "legion/utilities/collectives.h"
 #include "legion/utilities/resources.h"
 
+// Must epoch launches are deprecated but still implemented here
+LEGION_DISABLE_DEPRECATED_WARNINGS
+
 namespace Legion {
   namespace Internal {
 
@@ -461,5 +464,7 @@ namespace Legion {
 
   }  // namespace Internal
 }  // namespace Legion
+
+LEGION_REENABLE_DEPRECATED_WARNINGS
 
 #endif  // __LEGION_MUST_EPOCH_H__

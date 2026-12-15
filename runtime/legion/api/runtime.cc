@@ -3010,6 +3010,8 @@ namespace Legion {
     ctx->complete_frame(call);
   }
 
+  LEGION_DISABLE_DEPRECATED_WARNINGS
+
   //--------------------------------------------------------------------------
   FutureMap Runtime::execute_must_epoch(
       Context ctx, const MustEpochLauncher& launcher)
@@ -3019,6 +3021,8 @@ namespace Legion {
         launcher.provenance, ctx, __func__);
     return ctx->execute_must_epoch(launcher, call);
   }
+
+  LEGION_REENABLE_DEPRECATED_WARNINGS
 
   //--------------------------------------------------------------------------
   Future Runtime::select_tunable_value(

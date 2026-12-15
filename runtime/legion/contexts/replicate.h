@@ -737,8 +737,10 @@ namespace Legion {
       virtual Future detach_resources(
           ExternalResources resources, const bool flush, const bool unordered,
           Provenance* provenance) override;
+      LEGION_DISABLE_DEPRECATED_WARNINGS
       virtual FutureMap execute_must_epoch(
           const MustEpochLauncher& launcher, Provenance* provenance) override;
+      LEGION_REENABLE_DEPRECATED_WARNINGS
       virtual Future issue_timing_measurement(
           const TimingLauncher& launcher, Provenance* provenance) override;
       virtual Future select_tunable_value(

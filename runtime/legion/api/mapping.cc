@@ -667,6 +667,34 @@ namespace Legion {
     //--------------------------------------------------------------------------
     { }
 
+    //--------------------------------------------------------------------------
+    void Mapper::select_sharding_functor(
+        MapperContext ctx, const MustEpoch& epoch,
+        const SelectShardingFunctorInput& input,
+        MustEpochShardingFunctorOutput& output)
+    //--------------------------------------------------------------------------
+    {
+      Error error(LEGION_MAPPER_EXCEPTION);
+      error << "Mapper " << get_mapper_name()
+            << " does not implement select_sharding_functor for must epoch "
+               "launches. Must epoch launches are deprecated and will be "
+               "removed in the next release.";
+      error.raise();
+    }
+
+    //--------------------------------------------------------------------------
+    void Mapper::map_must_epoch(
+        MapperContext ctx, const MapMustEpochInput& input,
+        MapMustEpochOutput& output)
+    //--------------------------------------------------------------------------
+    {
+      Error error(LEGION_MAPPER_EXCEPTION);
+      error << "Mapper " << get_mapper_name()
+            << " does not implement map_must_epoch. Must epoch launches are "
+               "deprecated and will be removed in the next release.";
+      error.raise();
+    }
+
     LEGION_DISABLE_DEPRECATED_WARNINGS
 
     //--------------------------------------------------------------------------

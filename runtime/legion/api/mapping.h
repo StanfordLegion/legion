@@ -2187,6 +2187,10 @@ namespace Legion {
        * will do one map_must_epoch call on each shard with the constraints
        * that apply to the points owned by the shard. The default is not to
        * perform the map must epoch call as a collective operation.
+       *
+       * Must epoch launches are deprecated and will be removed in the next
+       * release. Mappers no longer need to implement this call; the default
+       * implementation reports an error if it is ever invoked.
        */
       struct MustEpochShardingFunctorOutput
         : public SelectShardingFunctorOutput {
@@ -2196,7 +2200,7 @@ namespace Legion {
       virtual void select_sharding_functor(
           MapperContext ctx, const MustEpoch& epoch,
           const SelectShardingFunctorInput& input,
-          MustEpochShardingFunctorOutput& output) = 0;
+          MustEpochShardingFunctorOutput& output);
       //------------------------------------------------------------------------
 
       /**
@@ -2231,6 +2235,10 @@ namespace Legion {
        * do a collective reduction across all the 'constraint_mappings' taking
        * the mappings with the highest weights and the lowest shard ID when
        * the weights are the same.
+       *
+       * Must epoch launches are deprecated and will be removed in the next
+       * release. Mappers no longer need to implement this call; the default
+       * implementation reports an error if it is ever invoked.
        */
       struct MappingConstraint {
         std::vector<const Task*> constrained_tasks;
@@ -2254,7 +2262,7 @@ namespace Legion {
       //------------------------------------------------------------------------
       virtual void map_must_epoch(
           MapperContext ctx, const MapMustEpochInput& input,
-          MapMustEpochOutput& output) = 0;
+          MapMustEpochOutput& output);
       //------------------------------------------------------------------------
 
       struct MapDataflowGraphInput {

@@ -36,6 +36,18 @@
 #include <stdio.h>
 #endif  // LEGION_USE_PYTHON_CFFI
 
+// CFFI cannot parse attributes so deprecation is only visible to compilers
+#if !defined(LEGION_USE_PYTHON_CFFI) && \
+    (defined(__GNUC__) || defined(__clang__))
+#define LEGION_C_DEPRECATED(x) __attribute__((deprecated(x)))
+#else
+#define LEGION_C_DEPRECATED(x)
+#endif
+#define LEGION_MUST_EPOCH_C_DEPRECATED                                      \
+  LEGION_C_DEPRECATED(                                                      \
+      "Must epoch launches are deprecated and will be removed in the next " \
+      "release, use concurrent index space launches instead")
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -2726,7 +2738,7 @@ extern "C"
       legion_task_id_t tid, legion_domain_t domain,
       legion_untyped_buffer_t global_arg, legion_argument_map_t map,
       legion_predicate_t pred /* = legion_predicate_true() */,
-      bool must /* = false */, legion_mapper_id_t id /* = 0 */,
+      bool must /* = false, deprecated */, legion_mapper_id_t id /* = 0 */,
       legion_mapping_tag_id_t tag /* = 0 */);
 
   /**
@@ -2738,7 +2750,7 @@ extern "C"
       legion_task_id_t tid, legion_domain_t domain, const void* buffer,
       size_t buffer_size, legion_argument_map_t map,
       legion_predicate_t pred /* = legion_predicate_true() */,
-      bool must /* = false */, legion_mapper_id_t id /* = 0 */,
+      bool must /* = false, deprecated */, legion_mapper_id_t id /* = 0 */,
       legion_mapping_tag_id_t tag /* = 0 */);
 
   /**
@@ -4069,6 +4081,7 @@ extern "C"
 
   // -----------------------------------------------------------------------
   // Must Epoch Operations
+  // These are deprecated and will be removed in the next release
   // -----------------------------------------------------------------------
 
   /**
@@ -4076,6 +4089,7 @@ extern "C"
    *
    * @see Legion::MustEpochLauncher::MustEpochLauncher()
    */
+  LEGION_MUST_EPOCH_C_DEPRECATED
   legion_must_epoch_launcher_t legion_must_epoch_launcher_create(
       legion_mapper_id_t id /* = 0 */,
       legion_mapping_tag_id_t launcher_tag /* = 0 */);
@@ -4085,6 +4099,7 @@ extern "C"
    *
    * @see Legion::MustEpochLauncher::~MustEpochLauncher()
    */
+  LEGION_MUST_EPOCH_C_DEPRECATED
   void legion_must_epoch_launcher_destroy(legion_must_epoch_launcher_t handle);
 
   /**
@@ -4092,6 +4107,7 @@ extern "C"
    *
    * @see Legion::Runtime::execute_must_epoch()
    */
+  LEGION_MUST_EPOCH_C_DEPRECATED
   legion_future_map_t legion_must_epoch_launcher_execute(
       legion_runtime_t runtime, legion_context_t ctx,
       legion_must_epoch_launcher_t launcher);
@@ -4101,6 +4117,7 @@ extern "C"
    *
    * @see Legion::Must_EpochLauncher::add_single_task()
    */
+  LEGION_MUST_EPOCH_C_DEPRECATED
   void legion_must_epoch_launcher_add_single_task(
       legion_must_epoch_launcher_t launcher, legion_domain_point_t point,
       legion_task_launcher_t handle);
@@ -4110,24 +4127,28 @@ extern "C"
    *
    * @see Legion::Must_EpochLauncher::add_index_task()
    */
+  LEGION_MUST_EPOCH_C_DEPRECATED
   void legion_must_epoch_launcher_add_index_task(
       legion_must_epoch_launcher_t launcher, legion_index_launcher_t handle);
 
   /**
    * @see Legion::Must_EpochLauncher::launch_domain
    */
+  LEGION_MUST_EPOCH_C_DEPRECATED
   void legion_must_epoch_launcher_set_launch_domain(
       legion_must_epoch_launcher_t launcher, legion_domain_t domain);
 
   /**
    * @see Legion::Must_EpochLauncher::launch_space
    */
+  LEGION_MUST_EPOCH_C_DEPRECATED
   void legion_must_epoch_launcher_set_launch_space(
       legion_must_epoch_launcher_t launcher, legion_index_space_t is);
 
   /**
    * @see Legion::Must_EpochLauncher::provenance
    */
+  LEGION_MUST_EPOCH_C_DEPRECATED
   void legion_must_epoch_launcher_set_provenance(
       legion_must_epoch_launcher_t launcher, const char* provenance);
 
@@ -5771,5 +5792,8 @@ extern "C"
 #ifdef __cplusplus
 }
 #endif
+
+#undef LEGION_MUST_EPOCH_C_DEPRECATED
+#undef LEGION_C_DEPRECATED
 
 #endif  // __LEGION_C_H__

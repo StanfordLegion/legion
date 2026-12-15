@@ -141,7 +141,11 @@ void top_level_task(const Task *task,
         RegionRequirement(output_lp, 0/*projection ID*/,
                           READ_WRITE, EXCLUSIVE, output_lr));
     daxpy_launcher.region_requirements[1].add_field(FID_C);
+    // Must parallelism is deprecated but still exercised by this test
+    LEGION_DISABLE_DEPRECATED_WARNINGS
     daxpy_launcher.must_parallelism = true;
+    LEGION_REENABLE_DEPRECATED_WARNINGS
+    daxpy_launcher.silence_warnings = true;
     runtime->execute_index_space(ctx, daxpy_launcher);
   }
                       

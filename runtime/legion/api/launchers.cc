@@ -72,6 +72,8 @@ namespace Legion {
   // IndexTaskLauncher
   /////////////////////////////////////////////////////////////
 
+  LEGION_DISABLE_DEPRECATED_WARNINGS
+
   //--------------------------------------------------------------------------
   IndexTaskLauncher::IndexTaskLauncher(void)
     : task_id(0), launch_domain(Domain::NO_DOMAIN),
@@ -115,6 +117,8 @@ namespace Legion {
       silence_warnings(false), elide_future_return(false)
   //--------------------------------------------------------------------------
   { }
+
+  LEGION_REENABLE_DEPRECATED_WARNINGS
 
   /////////////////////////////////////////////////////////////
   // InlineLauncher

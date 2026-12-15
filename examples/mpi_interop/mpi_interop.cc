@@ -131,13 +131,19 @@ void top_level_task(const Task *task,
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
   MPI_Comm_size(MPI_COMM_WORLD, &size);
   // Do a must epoch launch to align with the number of MPI ranks
+  // Must epoch launches are deprecated but still exercised by this example
+  LEGION_DISABLE_DEPRECATED_WARNINGS
   MustEpochLauncher must_epoch_launcher;
+  LEGION_REENABLE_DEPRECATED_WARNINGS
+  must_epoch_launcher.silence_warnings = true;
   Rect<1> launch_bounds(0,size - 1);
   ArgumentMap args_map;
   IndexLauncher index_launcher(MPI_INTEROP_TASK_ID, launch_bounds, 
                                TaskArgument(NULL, 0), args_map);
   must_epoch_launcher.add_index_task(index_launcher);
+  LEGION_DISABLE_DEPRECATED_WARNINGS
   runtime->execute_must_epoch(ctx, must_epoch_launcher);
+  LEGION_REENABLE_DEPRECATED_WARNINGS
 }
 
 int main(int argc, char **argv)

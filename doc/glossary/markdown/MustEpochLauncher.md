@@ -1,5 +1,8 @@
 # MustEpochLauncher
 
+**Deprecated:** must epoch launches are deprecated and will be removed in the next release of Legion.
+Use concurrent index space task launches instead.
+
 A MustEpochLauncher is actually a meta-launcher that simply contains other launcher objects.
 The idea is that instead of launching a bunch of tasks to the Legion runtime separately and hoping they run in parallel,
 applications can gather up a bunch of tasks (either a collection of individual tasks or one or more index tasks)
