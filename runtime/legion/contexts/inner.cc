@@ -5294,15 +5294,18 @@ namespace Legion {
         std::vector<OutputRequirement>* outputs, Provenance* provenance)
     //--------------------------------------------------------------------------
     {
+      LEGION_DISABLE_DEPRECATED_WARNINGS
       if (launcher.must_parallelism)
       {
         // Turn around and use a must epoch launcher
         MustEpochLauncher epoch_launcher(launcher.map_id, launcher.tag);
         epoch_launcher.add_index_task(launcher);
         epoch_launcher.provenance = launcher.provenance;
+        epoch_launcher.silence_warnings = launcher.silence_warnings;
         FutureMap result = execute_must_epoch(epoch_launcher, provenance);
         return result;
       }
+      LEGION_REENABLE_DEPRECATED_WARNINGS
       if (launcher.launch_domain.exists() &&
           (launcher.launch_domain.get_volume() == 0))
       {
@@ -5335,17 +5338,20 @@ namespace Legion {
         Provenance* provenance)
     //--------------------------------------------------------------------------
     {
+      LEGION_DISABLE_DEPRECATED_WARNINGS
       if (launcher.must_parallelism)
       {
         // Turn around and use a must epoch launcher
         MustEpochLauncher epoch_launcher(launcher.map_id, launcher.tag);
         epoch_launcher.add_index_task(launcher);
         epoch_launcher.provenance = launcher.provenance;
+        epoch_launcher.silence_warnings = launcher.silence_warnings;
         FutureMap result = execute_must_epoch(epoch_launcher, provenance);
         return reduce_future_map(
             result, redop, deterministic, launcher.map_id, launcher.tag,
             provenance, launcher.initial_value);
       }
+      LEGION_REENABLE_DEPRECATED_WARNINGS
       if (launcher.launch_domain.exists() &&
           (launcher.launch_domain.get_volume() == 0))
       {
@@ -6227,11 +6233,23 @@ namespace Legion {
       insert_unordered_ops(d_lock);
     }
 
+    LEGION_DISABLE_DEPRECATED_WARNINGS
+
     //--------------------------------------------------------------------------
     FutureMap InnerContext::execute_must_epoch(
         const MustEpochLauncher& launcher, Provenance* provenance)
     //--------------------------------------------------------------------------
     {
+      if (!launcher.silence_warnings)
+      {
+        Warning warning;
+        warning << "Must epoch launch in task " << get_task_name() << " (UID "
+                << get_unique_id()
+                << ") uses a deprecated feature that will be removed in the "
+                   "next release. Please use concurrent index space launches "
+                   "instead.";
+        warning.raise();
+      }
       MustEpochOp* epoch_op = runtime->get_operation<MustEpochOp>();
       FutureMap result = epoch_op->initialize(this, launcher, provenance);
       // Now find all the parent task regions we need to invalidate
@@ -6258,6 +6276,8 @@ namespace Legion {
         remap_unmapped_regions(current_trace, unmapped_regions, provenance);
       return result;
     }
+
+    LEGION_REENABLE_DEPRECATED_WARNINGS
 
     //--------------------------------------------------------------------------
     Future InnerContext::issue_timing_measurement(

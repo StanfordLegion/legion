@@ -486,31 +486,33 @@ def run_test_external1(launcher, root_dir, tmp_dir, bin_dir, env, thread_count, 
 
     # Fast Direct Solver
     # Contact: Chao Chen <cchen10@stanford.edu>
-    solver_dir = os.path.join(tmp_dir, 'fastSolver2')
-    clone_github('Charles-Chao-Chen', 'fastSolver2', solver_dir, tmp_dir)
-    solver = [[os.path.join(solver_dir, 'spmd_driver/solver'),
-        ['-machine', '1', '-core', '8', '-mtxlvl', '6', '-ll:cpu', '8', '-ll:csize', '1024']]]
-    run_cxx(solver, flags, launcher, root_dir, None, env, thread_count, timelimit)
+    # Disabled because it depends on must epoch launches, which are deprecated
+    # solver_dir = os.path.join(tmp_dir, 'fastSolver2')
+    # clone_github('Charles-Chao-Chen', 'fastSolver2', solver_dir, tmp_dir)
+    # solver = [[os.path.join(solver_dir, 'spmd_driver/solver'),
+    #     ['-machine', '1', '-core', '8', '-mtxlvl', '6', '-ll:cpu', '8', '-ll:csize', '1024']]]
+    # run_cxx(solver, flags, launcher, root_dir, None, env, thread_count, timelimit)
 
     # Parallel Research Kernels: Stencil
     # Contact: Wonchan Lee <wonchan@cs.stanford.edu>
-    prk_dir = os.path.join(tmp_dir, 'prk')
-    clone_github('magnatelee', 'PRK', prk_dir, tmp_dir)
-    # This uses a custom Makefile that requires additional
-    # configuration. Rather than go to that trouble it's easier to
-    # just use a copy of the standard Makefile template.
-    stencil_dir = os.path.join(prk_dir, 'LEGION', 'Stencil')
-    stencil_env = dict(list(env.items()) + [
-        ('OUTFILE', 'stencil'),
-        ('GEN_SRC', 'stencil.cc'),
-        ('CXXFLAGS', (env['CXXFLAGS'] if 'CXXFLAGS' in env else '') +
-         ' -DRADIUS=2 -DRESTRICT_KEYWORD -DDISABLE_BARRIER_MIGRATION'),
-    ])
-    makefile = os.path.join(root_dir, 'apps/Makefile.template')
-    cmd([make_exe, '-f', makefile, '-C', stencil_dir, '-j', str(thread_count)], env=stencil_env)
-    stencil = os.path.join(stencil_dir, 'stencil')
-    # HACK: work around stencil mapper issue with -ll:ext_sysmem 0
-    cmd([stencil, '4', '10', '1000', '-ll:ext_sysmem', '0'], env=env, timelimit=timelimit)
+    # Disabled because it depends on must epoch launches, which are deprecated
+    # prk_dir = os.path.join(tmp_dir, 'prk')
+    # clone_github('magnatelee', 'PRK', prk_dir, tmp_dir)
+    # # This uses a custom Makefile that requires additional
+    # # configuration. Rather than go to that trouble it's easier to
+    # # just use a copy of the standard Makefile template.
+    # stencil_dir = os.path.join(prk_dir, 'LEGION', 'Stencil')
+    # stencil_env = dict(list(env.items()) + [
+    #     ('OUTFILE', 'stencil'),
+    #     ('GEN_SRC', 'stencil.cc'),
+    #     ('CXXFLAGS', (env['CXXFLAGS'] if 'CXXFLAGS' in env else '') +
+    #      ' -DRADIUS=2 -DRESTRICT_KEYWORD -DDISABLE_BARRIER_MIGRATION'),
+    # ])
+    # makefile = os.path.join(root_dir, 'apps/Makefile.template')
+    # cmd([make_exe, '-f', makefile, '-C', stencil_dir, '-j', str(thread_count)], env=stencil_env)
+    # stencil = os.path.join(stencil_dir, 'stencil')
+    # # HACK: work around stencil mapper issue with -ll:ext_sysmem 0
+    # cmd([stencil, '4', '10', '1000', '-ll:ext_sysmem', '0'], env=env, timelimit=timelimit)
 
     # SNAP
     # Contact: Mike Bauer <mbauer@nvidia.com>

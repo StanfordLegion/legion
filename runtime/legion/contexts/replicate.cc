@@ -1072,7 +1072,9 @@ namespace Legion {
       hash_predicate(hasher, launcher.predicate, "predicate");
       hasher.hash(launcher.concurrent, "concurrent");
       hasher.hash(launcher.concurrent_functor, "concurrent_functor");
+      LEGION_DISABLE_DEPRECATED_WARNINGS
       hasher.hash(launcher.must_parallelism, "must_parallelism");
+      LEGION_REENABLE_DEPRECATED_WARNINGS
       hasher.hash(launcher.map_id, "map_id");
       hasher.hash(launcher.tag, "tag");
       hash_argument(hasher, safe_level, launcher.map_arg, "map_arg");
@@ -5530,14 +5532,17 @@ namespace Legion {
         std::vector<OutputRequirement>* outputs, Provenance* provenance)
     //--------------------------------------------------------------------------
     {
+      LEGION_DISABLE_DEPRECATED_WARNINGS
       if (launcher.must_parallelism)
       {
         // Turn around and use a must epoch launcher
         MustEpochLauncher epoch_launcher(launcher.map_id, launcher.tag);
         epoch_launcher.add_index_task(launcher);
+        epoch_launcher.silence_warnings = launcher.silence_warnings;
         FutureMap result = execute_must_epoch(epoch_launcher, provenance);
         return result;
       }
+      LEGION_REENABLE_DEPRECATED_WARNINGS
       for (int i = 0;
            runtime->safe_control_replication && (i < 2) &&
            ((current_trace == nullptr) || !current_trace->is_fixed());
@@ -5596,17 +5601,20 @@ namespace Legion {
         Provenance* provenance)
     //--------------------------------------------------------------------------
     {
+      LEGION_DISABLE_DEPRECATED_WARNINGS
       if (launcher.must_parallelism)
       {
         // Turn around and use a must epoch launcher
         MustEpochLauncher epoch_launcher(launcher.map_id, launcher.tag);
         epoch_launcher.add_index_task(launcher);
+        epoch_launcher.silence_warnings = launcher.silence_warnings;
         FutureMap result = execute_must_epoch(epoch_launcher, provenance);
         // Reduce the future map down to a future
         return reduce_future_map(
             result, redop, deterministic, launcher.map_id, launcher.tag,
             provenance, launcher.initial_value);
       }
+      LEGION_REENABLE_DEPRECATED_WARNINGS
       for (int i = 0;
            runtime->safe_control_replication && (i < 2) &&
            ((current_trace == nullptr) || !current_trace->is_fixed());
@@ -6967,11 +6975,23 @@ namespace Legion {
       return result;
     }
 
+    LEGION_DISABLE_DEPRECATED_WARNINGS
+
     //--------------------------------------------------------------------------
     FutureMap ReplicateContext::execute_must_epoch(
         const MustEpochLauncher& launcher, Provenance* provenance)
     //--------------------------------------------------------------------------
     {
+      if (!launcher.silence_warnings)
+      {
+        Warning warning;
+        warning << "Must epoch launch in task " << get_task_name() << " (UID "
+                << get_unique_id()
+                << ") uses a deprecated feature that will be removed in the "
+                   "next release. Please use concurrent index space launches "
+                   "instead.";
+        warning.raise();
+      }
       for (int i = 0;
            runtime->safe_control_replication && (i < 2) &&
            ((current_trace == nullptr) || !current_trace->is_fixed());
@@ -7023,6 +7043,8 @@ namespace Legion {
         remap_unmapped_regions(current_trace, unmapped_regions, provenance);
       return result;
     }
+
+    LEGION_REENABLE_DEPRECATED_WARNINGS
 
     //--------------------------------------------------------------------------
     Future ReplicateContext::issue_timing_measurement(

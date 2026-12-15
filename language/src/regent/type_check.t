@@ -4199,6 +4199,7 @@ function type_check.stat_must_epoch(cx, node)
   if cx.must_epoch then
     report.error(node, "nested must epochs are not supported")
   end
+  report.warn(node, "WARNING: must_epoch is deprecated and will be removed in the next release")
 
   local cx = cx:new_local_scope(true)
   return ast.typed.stat.MustEpoch {

@@ -141,7 +141,9 @@ namespace Legion {
     NEW_OPAQUE_WRAPPER(legion_release_launcher_t, ReleaseLauncher*);
     NEW_OPAQUE_WRAPPER(legion_attach_launcher_t, AttachLauncher*);
     NEW_OPAQUE_WRAPPER(legion_index_attach_launcher_t, IndexAttachLauncher*);
+    LEGION_DISABLE_DEPRECATED_WARNINGS
     NEW_OPAQUE_WRAPPER(legion_must_epoch_launcher_t, MustEpochLauncher*);
+    LEGION_REENABLE_DEPRECATED_WARNINGS
     NEW_OPAQUE_WRAPPER(legion_physical_region_t, PhysicalRegion*);
     NEW_OPAQUE_WRAPPER(legion_external_resources_t, ExternalResources*);
 #define ACCESSOR_ARRAY(DIM) \

@@ -736,8 +736,10 @@ namespace Legion {
           Provenance* provenance) override;
       virtual void progress_unordered_operations(
           bool end_task = false) override;
+      LEGION_DISABLE_DEPRECATED_WARNINGS
       virtual FutureMap execute_must_epoch(
           const MustEpochLauncher& launcher, Provenance* provenance) override;
+      LEGION_REENABLE_DEPRECATED_WARNINGS
       virtual Future issue_timing_measurement(
           const TimingLauncher& launcher, Provenance* provenance) override;
       virtual Future select_tunable_value(

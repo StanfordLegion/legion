@@ -3167,9 +3167,18 @@ namespace Legion {
      * correctness of tasks which use simultaneous coherence and perform
      * synchronization between different physical instances (e.g. using
      * phase barriers or reservations).
+     *
+     * Must epoch launches are deprecated and will be removed in the next
+     * release. Use concurrent index space launches instead.
      */
+    // GCC 10 warns about the deprecated parameter type in this declaration
+    LEGION_DISABLE_DEPRECATED_WARNINGS
+    LEGION_DEPRECATED(
+        "Must epoch launches are deprecated and will be removed in the next "
+        "release, use concurrent index space launches instead")
     FutureMap execute_must_epoch(
         Context ctx, const MustEpochLauncher& launcher);
+    LEGION_REENABLE_DEPRECATED_WARNINGS
   public:
     //------------------------------------------------------------------------
     // Tunable Variables

@@ -32,6 +32,7 @@ import re
 import subprocess
 import sys
 import threading
+import warnings
 import weakref
 
 # Python 3.x compatibility:
@@ -2533,6 +2534,9 @@ class MustEpochLaunch(object):
     __slots__ = ['domain', 'launcher']
 
     def __init__(self, domain=None):
+        warnings.warn(
+            'MustEpochLaunch is deprecated and will be removed in the next release',
+            FutureWarning, stacklevel=2)
         if isinstance(domain, Domain):
             self.domain = domain
         elif isinstance(domain, Ispace):

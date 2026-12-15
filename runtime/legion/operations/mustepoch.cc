@@ -25,6 +25,9 @@
 #include "legion/tasks/slice.h"
 #include "legion/utilities/provenance.h"
 
+// Must epoch launches are deprecated but still implemented here
+LEGION_DISABLE_DEPRECATED_WARNINGS
+
 namespace Legion {
   namespace Internal {
 
@@ -2411,3 +2414,5 @@ namespace Legion {
 
   }  // namespace Internal
 }  // namespace Legion
+
+LEGION_REENABLE_DEPRECATED_WARNINGS

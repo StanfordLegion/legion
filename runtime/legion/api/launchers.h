@@ -180,7 +180,11 @@ namespace Legion {
    * index space launches.
    * @see Runtime
    */
+  // Clang reports deprecated members at the class head when an implicit
+  // copy or move is generated, so only the head is silenced here
+  LEGION_DISABLE_DEPRECATED_WARNINGS
   struct IndexTaskLauncher {
+    LEGION_REENABLE_DEPRECATED_WARNINGS
   public:
     IndexTaskLauncher(void);
     IndexTaskLauncher(
@@ -243,6 +247,9 @@ namespace Legion {
     bool concurrent;                  // = false
     // This will convert this index space launch into a must
     // epoch launch which supports interfering region requirements
+    LEGION_DEPRECATED(
+        "Must epoch launches are deprecated and will be removed in the next "
+        "release, use concurrent index space launches instead")
     bool must_parallelism;
     MapperID map_id;
     MappingTagID tag;
@@ -1062,8 +1069,14 @@ namespace Legion {
    * These conditions include true data dependences on regions as well
    * as cases where mapping decisions artificially serialize operations
    * such as two tasks being mapped to the same processor.
+   *
+   * Must epoch launches are deprecated and will be removed in the next
+   * release. Use concurrent index space launches instead.
    */
-  struct MustEpochLauncher {
+  struct LEGION_DEPRECATED(
+      "Must epoch launches are deprecated and will be removed in the next "
+      "release, use concurrent index space launches instead")
+      MustEpochLauncher {
   public:
     MustEpochLauncher(MapperID id = 0, MappingTagID tag = 0);
   public:

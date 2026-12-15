@@ -1084,6 +1084,8 @@ namespace Legion {
       error.raise();
     }
 
+    LEGION_DISABLE_DEPRECATED_WARNINGS
+
     //--------------------------------------------------------------------------
     FutureMap LeafContext::execute_must_epoch(
         const MustEpochLauncher& launcher, Provenance* provenance)
@@ -1095,6 +1097,8 @@ namespace Legion {
       error.raise();
       return FutureMap();
     }
+
+    LEGION_REENABLE_DEPRECATED_WARNINGS
 
     //--------------------------------------------------------------------------
     Future LeafContext::issue_timing_measurement(

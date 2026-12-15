@@ -168,7 +168,11 @@ void top_level_task(const Task *task,
     // cannot run in parallel, the runtime will report an error and indicate
     // the cause of it.
     {
+        // Must epoch launches are deprecated but still exercised by this example
+        LEGION_DISABLE_DEPRECATED_WARNINGS
         MustEpochLauncher must_epoch_launcher;
+        LEGION_REENABLE_DEPRECATED_WARNINGS
+        must_epoch_launcher.silence_warnings = true;
         // Need a separate array for storing these until we call the runtime
         std::vector<SPMDArgs> args(num_subregions);
         // For each of our parallel tasks launch off a task with the ghost regions
@@ -234,7 +238,9 @@ void top_level_task(const Task *task,
         }
         // Specify our launch domain
         must_epoch_launcher.launch_domain = Domain(Point<1>(0), Point<1>(num_subregions-1));
+        LEGION_DISABLE_DEPRECATED_WARNINGS
         FutureMap fm = runtime->execute_must_epoch(ctx, must_epoch_launcher);
+        LEGION_REENABLE_DEPRECATED_WARNINGS
         // wait for completion at least
         fm.wait_all_results();
 
