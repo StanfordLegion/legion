@@ -15,21 +15,21 @@
 #------------------------------------------------------------------------------#
 
 cmake_minimum_required(VERSION 3.22 FATAL_ERROR)
-project(LegionTest_empty_preimage)
+project(LegionTest_empty_preimage_test)
 
 # Only search if were building stand-alone and not as part of Legion
 if(NOT Legion_SOURCE_DIR)
   find_package(Legion REQUIRED)
 endif()
 
-add_executable(empty_preimage empty_preimage.cc)
-target_link_libraries(empty_preimage Legion::Legion)
-target_compile_options(empty_preimage PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${CXX_BUILD_WARNING_FLAGS}>)
+add_executable(empty_preimage_test empty_preimage.cc)
+target_link_libraries(empty_preimage_test Legion::Legion)
+target_compile_options(empty_preimage_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${CXX_BUILD_WARNING_FLAGS}>)
 if(Legion_ENABLE_TESTING)
   foreach(kind gather scatter copy)
-    add_test(NAME empty_preimage_${kind} COMMAND ${Legion_TEST_LAUNCHER} $<TARGET_FILE:empty_preimage> ${Legion_TEST_ARGS} -ll:cpu 3 -kind ${kind} -mode empty)
+    add_test(NAME empty_preimage_test_${kind} COMMAND ${Legion_TEST_LAUNCHER} $<TARGET_FILE:empty_preimage_test> ${Legion_TEST_ARGS} -ll:cpu 3 -kind ${kind} -mode empty)
   endforeach()
-  add_test(NAME empty_preimage_gather_alt COMMAND ${Legion_TEST_LAUNCHER} $<TARGET_FILE:empty_preimage> ${Legion_TEST_ARGS} -ll:cpu 3 -kind gather -mode alt)
-  add_test(NAME empty_preimage_disjoint COMMAND ${Legion_TEST_LAUNCHER} $<TARGET_FILE:empty_preimage> ${Legion_TEST_ARGS} -ll:cpu 3 -kind disjoint -pdelay 20)
-  add_test(NAME empty_preimage_disjoint_untraced COMMAND ${Legion_TEST_LAUNCHER} $<TARGET_FILE:empty_preimage> ${Legion_TEST_ARGS} -ll:cpu 3 -kind disjoint -pdelay 20 -trace 0)
+  add_test(NAME empty_preimage_test_gather_alt COMMAND ${Legion_TEST_LAUNCHER} $<TARGET_FILE:empty_preimage_test> ${Legion_TEST_ARGS} -ll:cpu 3 -kind gather -mode alt)
+  add_test(NAME empty_preimage_test_disjoint COMMAND ${Legion_TEST_LAUNCHER} $<TARGET_FILE:empty_preimage_test> ${Legion_TEST_ARGS} -ll:cpu 3 -kind disjoint -pdelay 20)
+  add_test(NAME empty_preimage_test_disjoint_untraced COMMAND ${Legion_TEST_LAUNCHER} $<TARGET_FILE:empty_preimage_test> ${Legion_TEST_ARGS} -ll:cpu 3 -kind disjoint -pdelay 20 -trace 0)
 endif()

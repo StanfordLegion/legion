@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Stanford University, NVIDIA Corporation
+ * Copyright 2026 Stanford University, NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -119,29 +119,31 @@ namespace Realm {
       return pinned_sysmems.count(mem->me) > 0;
     }
 
+    static GPU *mem_to_gpu(const MemoryImpl *mem);
+
     bool GPU::is_accessible_gpu_mem(const MemoryImpl *mem) const
     {
       assert(mem != nullptr);
-      switch(mem->get_kind()) {
-      case Memory::GPU_FB_MEM:
-      {
-        const HipDeviceMemoryInfo *mem_info =
-            mem->find_module_specific<HipDeviceMemoryInfo>();
-        return (mem_info != nullptr) &&
-               ((mem_info->gpu == this) ||
-                (info->peers.find(mem_info->gpu->info->index) != info->peers.end()));
-      }
-      default:
-        break;
-      }
-      return false;
+      // Unlike the CUDA module, GPUFBMemory has no HipDeviceMemoryInfo (only
+      // GPUDynamicFBMemory does), so find the owning GPU the way the copy code does.
+      const GPU *owner = mem_to_gpu(mem);
+      // peers holds HIP device IDs
+      return (owner != nullptr) &&
+             ((owner == this) || (info->peers.count(owner->info->device) > 0));
     }
 
+    // Picks the stream for a copy.  peer_on_dst runs copies between peer GPUs on the
+    // destination GPU; leave it false for kernels launched on the source GPU.  *host_copy
+    // (if given) is set to whether the copy reads or writes host memory.
     static GPUStream *select_stream(GPU *dst, GPU *src, GPU *channel_gpu,
                                     const GPU::HipIpcMapping *dst_mapping,
-                                    MemoryImpl *src_mem, MemoryImpl *dst_mem)
+                                    MemoryImpl *src_mem, MemoryImpl *dst_mem,
+                                    bool peer_on_dst = false, bool *host_copy = nullptr)
     {
       assert(channel_gpu != nullptr);
+      if(host_copy != nullptr) {
+        *host_copy = false;
+      }
       // Assume the channel_gpu is always available and will fill in the role for when src
       // or dst is null.  This could be the case if the src/dst mem is pageable and we
       // have pageable access
@@ -154,7 +156,7 @@ namespace Realm {
 
       // IPC copy
       if(dst_mapping != nullptr) {
-        return src->hipipc_streams[dst_mapping->owner];
+        return dst_mapping->stream_pool->get_next_stream();
       }
 
       const bool src_gpu_mem = src->is_accessible_gpu_mem(src_mem);
@@ -164,17 +166,26 @@ namespace Realm {
         if(src == dst) {
           return src->get_next_d2d_stream();
         }
-        // P2P copy
-        return src->peer_to_peer_streams[dst->info->index];
+        // P2P copy.  A copy kernel on the destination GPU reads the source over the link.
+        // On MI250X that was as fast as running on the source GPU for contiguous 16MiB
+        // copies and faster for everything else: 30% for strided 16MiB copies, 21% for
+        // 1MiB copies and 14% for small ones.
+        if(peer_on_dst && (dst->info->peers.count(src->info->device) > 0)) {
+          return dst->get_next_p2p_stream(src->info->index);
+        }
+        return src->get_next_p2p_stream(dst->info->index);
+      }
+      if(host_copy != nullptr) {
+        *host_copy = true;
       }
       // D2H copy
       if(src_gpu_mem) {
-        return src->device_to_host_stream;
+        return src->get_next_d2h_stream();
       }
       // H2D or H2H copy.  We use the destination gpu here instead, since it does not
       // matter what GPU actually accesses the host memory, as we want to minimize any
       // peer traffic that might occur
-      return dst->host_to_device_stream;
+      return dst->get_next_h2d_stream();
     }
 #ifndef __HIP_PLATFORM_NVIDIA__
     static void get_nonaffine_strides(size_t &pitch, size_t &height,
@@ -424,6 +435,15 @@ namespace Realm {
           std::min(std::min(icount, ocount), (bytes_left / (contig_bytes * lines)));
 
       if(needs_transpose(in_lstride, in_pstride, out_lstride, out_pstride)) {
+        // The transpose kernel works in elements of min_align bytes and divides every
+        // stride by that size, so the plane strides must be multiples of it too.  (A
+        // batched rectangle records its plane stride as a number of lines instead.)
+        // For example, reading an array of 6-byte structures across its elements gives
+        // a plane stride of 6 bytes, while the field, the addresses and the line
+        // strides may all be multiples of 4.
+        min_align = std::min(min_align, calculate_type_alignment(in_pstride));
+        min_align = std::min(min_align, calculate_type_alignment(out_pstride));
+
         transpose_info.src = static_cast<uintptr_t>(in_base + in_offset);
         transpose_info.dst = static_cast<uintptr_t>(out_base + out_offset);
 
@@ -535,13 +555,16 @@ namespace Realm {
       // Maximum amount to transfer in a single quantum in order to ensure other requests
       // have a chance to make forward progress.  This should be large enough that the
       // overhead of splitting the copy shouldn't be noticable in terms of latency (4GiB
-      // should be good here for most purposes)
+      // should be good here for most purposes).  Kept 64 bytes under 4GiB, which keeps
+      // every rectangle of a copy kernel launch under 2^32 elements (the kernel's tile
+      // counts are 32-bit) without changing the copy's alignment.
       // TODO: make controllable
-      const size_t flow_control_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+      const size_t flow_control_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL - 64;
 
       ReadSequenceCache rseqcache(this, 2 << 20);
       WriteSequenceCache wseqcache(this, 2 << 20);
       GPUStream *stream = 0;
+      bool host_copy = false;
       size_t total_bytes = 0;
 
       AffineCopyInfo<3> copy_infos;
@@ -641,8 +664,9 @@ namespace Realm {
           }
         }
 
-        stream = select_stream(out_gpu, in_gpu, channel->get_gpu(), out_mapping,
-                               in_port->mem, out_port->mem);
+        stream =
+            select_stream(out_gpu, in_gpu, channel->get_gpu(), out_mapping, in_port->mem,
+                          out_port->mem, /*peer_on_dst=*/true, &host_copy);
         assert(stream != NULL);
 
         AutoGPUContext agc(stream->get_gpu());
@@ -759,8 +783,13 @@ namespace Realm {
           bytes_to_fence += bytes;
         }
 
+        // The transpose kernel takes rows of up to HIP_MAX_FIELD_BYTES, and only as many
+        // elements of min_align bytes as fit across one of its tiles.  Anything else
+        // goes through the 2D copies below.
         if(in_gpu && in_gpu->can_access_peer(out_gpu) && transpose_copy.extents[0] != 0 &&
-           transpose_copy.extents[0] <= HIP_MAX_FIELD_BYTES) {
+           transpose_copy.extents[0] <= HIP_MAX_FIELD_BYTES &&
+           stream->get_gpu()->transpose_kernel_fits(transpose_copy.extents[0],
+                                                    min_align)) {
           log_gpudma.info() << "\t Launching 2D transpose kernel";
           stream->get_gpu()->launch_transpose_kernel(transpose_copy, min_align, stream);
           bytes_to_fence += transpose_copy.extents[0] * transpose_copy.extents[1] *
@@ -822,8 +851,13 @@ namespace Realm {
           log_gpudma.info() << "\tLaunching batch kernel for rects="
                             << copy_infos.num_rects << " bytes=" << copy_info_total
                             << " out_is_ipc=" << out_is_ipc;
-          stream->get_gpu()->launch_batch_affine_kernel(
-              &copy_infos, 3, min_align, copy_info_total / min_align, stream, arg_size);
+          // Copies that read or write host memory over a host link get their own
+          // kernels and a smaller grid (see cfg_host_copy_blocks).
+          GPU *gpu = stream->get_gpu();
+          const bool link_copy = host_copy && gpu->host_link;
+          gpu->launch_batch_affine_kernel(
+              &copy_infos, 3, min_align, copy_info_total / min_align, stream, arg_size,
+              link_copy ? gpu->host_copy_max_blocks : 0, link_copy);
           bytes_to_fence += copy_info_total;
         }
         if(bytes_to_fence > 0) {

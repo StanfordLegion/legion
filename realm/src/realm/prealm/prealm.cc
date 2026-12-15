@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Stanford University, NVIDIA Corporation
+ * Copyright 2026 Stanford University, NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -1746,7 +1746,7 @@ namespace PRealm {
          << file_name.substr(pct + 1);
       file_name = ss.str();
     } else if(total_address_spaces > 1) {
-      log_pr.error()
+      log_pr.fatal()
           << "When running in multi-process configurations PRealm requires "
           << "that all filenames contain a '%%' delimiter so each process will "
              "be "
@@ -1758,7 +1758,7 @@ namespace PRealm {
     // Create the logfile
     f = pr_fopen(file_name, "wb");
     if(!f) {
-      log_pr.error() << "PRealm is unable to open file " << file_name << " for writing";
+      log_pr.fatal() << "PRealm is unable to open file " << file_name << " for writing";
       exit(1);
     }
     // Log the preamble

@@ -229,6 +229,10 @@ cache: &global_cache
   UCC_SHA256: "b40df0db75b8505844547574a3a7dad16c9033d7e1ca099ea8508bc57a62b454"
   UCX_WARN_UNUSED_ENV_VARS: "n"
   # mpi_interop example requires MPI to build correctly
+  # mpich-3.2
+  MPIR_CVAR_CH3_NOLOCAL: "1"
+  # mpich-3.3 & above
+  MPIR_CVAR_NOLOCAL: "1"
   USE_MPI: "1"
 .ucx_dynamic: &ucx_dynamic
   EXTRA_CMAKE_ARGS: "-DLegion_UCX_DYNAMIC_LOAD=ON"

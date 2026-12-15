@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Stanford University, NVIDIA Corporation
+ * Copyright 2026 Stanford University, NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -76,6 +76,11 @@ typedef int realm_custom_serdez_id_t;
 typedef unsigned realm_event_gen_t;
 typedef int realm_field_id_t;
 typedef unsigned long long realm_barrier_timestamp_t;
+
+typedef struct realm_barrier_t {
+  realm_event_t id;
+  realm_barrier_timestamp_t timestamp;
+} realm_barrier_t;
 
 // type of external resource
 typedef enum realm_external_resource_type_enum
@@ -167,6 +172,14 @@ typedef struct realm_region_instance_copy_params_t {
 #define REALM_NO_EVENT ((realm_event_t)0ULL)
 #define REALM_NO_USER_EVENT ((realm_user_event_t)0ULL)
 #define REALM_NO_INST ((realm_region_instance_t)0ULL)
+#ifdef __cplusplus
+#define REALM_NO_BARRIER (realm_barrier_t{REALM_NO_EVENT, 0ULL})
+#else
+#define REALM_NO_BARRIER ((realm_barrier_t){REALM_NO_EVENT, 0ULL})
+#endif
+
+#define REALM_BARRIER_MAX_PHASES                                                         \
+  (((realm_event_gen_t)1U << REALM_EVENT_GENERATION_BITS) - 1U)
 
 #define REALM_TASK_ID_PROCESSOR_NOP ((realm_task_func_id_t)0U)
 #define REALM_TASK_ID_PROCESSOR_INIT ((realm_task_func_id_t)1U)
@@ -350,6 +363,10 @@ typedef enum realm_status_enum
   REALM_CUDA_ERROR_NOT_ENABLED = -14001,
   REALM_MODULE_CONFIG_ERROR_INVALID_NAME = -16001,
   REALM_MODULE_CONFIG_ERROR_NO_RESOURCE = -16002,
+  REALM_MODULE_CONFIG_ERROR_INVALID_TYPE = -16003,
+  REALM_BARRIER_ERROR_INVALID_BARRIER = -17001,
+  REALM_BARRIER_ERROR_INVALID_ARRIVAL_COUNT = -17002,
+  REALM_BARRIER_ERROR_INVALID_REDUCTION = -17003,
 } realm_status_t;
 
 typedef realm_status_t RealmStatus;
@@ -803,6 +820,19 @@ realm_status_t REALM_EXPORT realm_event_has_triggered(realm_runtime_t runtime,
                                                       realm_event_t event,
                                                       int *has_triggered, int *poisoned);
 
+/**
+ * @brief Subscribes to an event (or barrier ID), ensuring that the triggeredness of the
+ * event will be available as soon as possible without having to call wait.
+ *
+ * @param runtime The runtime instance to use.
+ * @param event The event (or barrier ID) to subscribe to.
+ * @return Realm status indicating success or failure.
+ *
+ * @ingroup Event
+ */
+realm_status_t REALM_EXPORT realm_event_subscribe(realm_runtime_t runtime,
+                                                  realm_event_t event);
+
 /*
  * @defgroup UserEvent UserEvent API
  * @ingroup Realm
@@ -833,6 +863,156 @@ realm_status_t REALM_EXPORT realm_user_event_trigger(realm_runtime_t runtime,
                                                      realm_user_event_t event,
                                                      realm_event_t wait_on,
                                                      int ignore_faults);
+
+/*
+ * @defgroup Barrier Barrier API
+ * @ingroup Realm
+ */
+
+/**
+ * @brief Creates a new barrier expecting \p expected_arrivals arrivals per generation.
+ *
+ * \p expected_arrivals must be positive.
+ *
+ * A barrier handle's \c id field is a \c realm_event_t and may be passed directly to
+ * event operations such as realm_event_wait, realm_event_has_triggered,
+ * realm_event_subscribe, realm_event_merge, and \c wait_on parameters.
+ *
+ * @param runtime The runtime instance to use.
+ * @param expected_arrivals Number of arrivals expected per generation (must be > 0).
+ * @param redop_id Reduction operator ID, or 0 for a plain (non-reduction) barrier.
+ * @param initial_value Pointer to the initial reduction value when \p redop_id != 0,
+ *                      or NULL when \p redop_id == 0.
+ * @param initial_value_size Size in bytes of \p initial_value (must match the reduction
+ *                           operator's LHS size when \p redop_id != 0, or 0 when
+ *                           \p redop_id == 0).
+ * @param[out] barrier The newly created barrier handle.
+ * @return Realm status indicating success or failure.
+ *
+ * @ingroup Barrier
+ */
+realm_status_t REALM_EXPORT realm_barrier_create(
+    realm_runtime_t runtime, unsigned expected_arrivals, realm_reduction_op_id_t redop_id,
+    const void *initial_value, size_t initial_value_size, realm_barrier_t *barrier);
+
+/**
+ * @brief Destroys a barrier.
+ *
+ * @param runtime The runtime instance to use.
+ * @param barrier The barrier to destroy.
+ * @return Realm status indicating success or failure.
+ *
+ * @ingroup Barrier
+ */
+realm_status_t REALM_EXPORT realm_barrier_destroy(realm_runtime_t runtime,
+                                                  realm_barrier_t barrier);
+
+/**
+ * @brief Advances a barrier handle to the next phase (generation).
+ *
+ * The returned handle's \c timestamp is cleared to 0 regardless of the timestamp on
+ * \p barrier. Attempting to advance past \c REALM_BARRIER_MAX_PHASES sets
+ * \p next_barrier to \c REALM_NO_BARRIER and returns \c REALM_SUCCESS.
+ *
+ * @param runtime The runtime instance to use.
+ * @param barrier The barrier handle to advance.
+ * @param[out] next_barrier The barrier handle for the next phase, or
+ *                          \c REALM_NO_BARRIER past the last phase.
+ * @return Realm status indicating success or failure.
+ *
+ * @ingroup Barrier
+ */
+realm_status_t REALM_EXPORT realm_barrier_advance(realm_runtime_t runtime,
+                                                  realm_barrier_t barrier,
+                                                  realm_barrier_t *next_barrier);
+
+/**
+ * @brief Gets the previous phase (generation) of a barrier handle.
+ *
+ * As with realm_barrier_advance, the returned handle's \c timestamp is cleared to 0.
+ * Generation 0 is returned unchanged.
+ *
+ * @param runtime The runtime instance to use.
+ * @param barrier The barrier handle.
+ * @param[out] prev_barrier The barrier handle for the previous phase.
+ * @return Realm status indicating success or failure.
+ *
+ * @ingroup Barrier
+ */
+realm_status_t REALM_EXPORT realm_barrier_get_previous_phase(
+    realm_runtime_t runtime, realm_barrier_t barrier, realm_barrier_t *prev_barrier);
+
+/**
+ * @brief Alters the expected arrival count of a barrier.
+ *
+ * Adjusts the expected arrival count of \p barrier by \p delta. When raising
+ * (\p delta > 0), \p new_barrier carries a timestamp that must be used by arrivals
+ * ordered after this adjustment so they cannot complete the generation before the
+ * increase takes effect.
+ *
+ * A \p delta of 0 changes nothing and returns \p barrier unchanged (including its
+ * timestamp).
+ *
+ * @param runtime The runtime instance to use.
+ * @param barrier The barrier handle to alter.
+ * @param delta The signed change to apply to the expected arrival count.
+ * @param[out] new_barrier The new barrier handle (or \p barrier unchanged when
+ *                         \p delta == 0).
+ * @return Realm status indicating success or failure.
+ *
+ * @ingroup Barrier
+ */
+realm_status_t REALM_EXPORT
+realm_barrier_alter_arrival_count(realm_runtime_t runtime, realm_barrier_t barrier,
+                                  int delta, realm_barrier_t *new_barrier);
+
+/**
+ * @brief Arrives at a barrier, satisfying \p count arrivals for its generation.
+ *
+ * A \p count of 0 does nothing (logs a warning and ignores \p wait_on and
+ * \p reduce_value). A \p count greater than \c INT_MAX is only permitted when
+ * \p reduce_value_size == 0.
+ *
+ * @param runtime The runtime instance to use.
+ * @param barrier The barrier handle to arrive on.
+ * @param count The number of arrivals to satisfy.
+ * @param wait_on An event (or barrier ID) that must trigger before the arrival takes
+ *                effect, or \c REALM_NO_EVENT for an immediate arrival.
+ * @param reduce_value Pointer to the reduction value to apply, or NULL when
+ *                     \p reduce_value_size == 0.
+ * @param reduce_value_size Size in bytes of \p reduce_value (0 for a count-only
+ *                          arrival).
+ * @return Realm status indicating success or failure.
+ *
+ * @ingroup Barrier
+ */
+realm_status_t REALM_EXPORT realm_barrier_arrive(realm_runtime_t runtime,
+                                                 realm_barrier_t barrier, unsigned count,
+                                                 realm_event_t wait_on,
+                                                 const void *reduce_value,
+                                                 size_t reduce_value_size);
+
+/**
+ * @brief Retrieves the resulting reduction value of a reduction barrier generation.
+ *
+ * This call does not subscribe to the barrier: on a remote node that has not learned
+ * of the generation, \p ready will remain 0 until the caller waits on or subscribes to
+ * \c barrier.id.
+ *
+ * @param runtime The runtime instance to use.
+ * @param barrier The barrier handle to query.
+ * @param[out] value Buffer to receive the reduction result.
+ * @param value_size Size in bytes of \p value (must match the reduction operator's
+ *                   LHS size).
+ * @param[out] ready Set to 1 if the generation has triggered and \p value was populated,
+ *                   or 0 if the generation has not triggered yet.
+ * @return Realm status indicating success or failure.
+ *
+ * @ingroup Barrier
+ */
+realm_status_t REALM_EXPORT realm_barrier_get_result(realm_runtime_t runtime,
+                                                     realm_barrier_t barrier, void *value,
+                                                     size_t value_size, int *ready);
 
 /*
  * @defgroup RegionInstance RegionInstance API

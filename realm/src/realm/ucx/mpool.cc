@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 NVIDIA Corporation
+ * Copyright 2026 NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -127,7 +127,7 @@ namespace Realm {
       objs_per_chunk = chunk_obj_size / obj_size;
 
       if(!expand(init_num_objs)) {
-        log_ucp_mp.error() << "mpool initial expansion to " << init_num_objs
+        log_ucp_mp.fatal() << "mpool initial expansion to " << init_num_objs
                            << " objects failed";
         abort();
       }

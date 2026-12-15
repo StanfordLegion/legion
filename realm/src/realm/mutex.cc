@@ -45,6 +45,7 @@ typedef pthread_rwlock_t NativeRWLock;
 #include "realm/mutex.h"
 #include "realm/timers.h"
 #include "realm/faults.h"
+#include "realm/threads.h"
 
 #include <assert.h>
 #include <new>
@@ -224,12 +225,12 @@ namespace Realm {
           spin = true;
         } else {
           // on the first iteration, set the next_sleep_time - on others,
-          //  check it
+          //  keep spinning until it has passed
           if(next_sleep_time == -1) {
             next_sleep_time = (Clock::current_time_in_nanoseconds() + sleep_timeout);
             spin = true;
           } else {
-            spin = (Clock::current_time_in_nanoseconds() >= next_sleep_time);
+            spin = (Clock::current_time_in_nanoseconds() < next_sleep_time);
           }
         }
         break;
@@ -250,13 +251,15 @@ namespace Realm {
       }
 
 #if defined(REALM_ON_LINUX) && !defined(REALM_NO_USE_FUTEX)
+      // doorbells only synchronize threads within this process
+      //
       // if we can transition from AWAKE->ASLEEP, we ask the kernel to
       //  wait for someone to wake us (if val changes before we get there,
       //   we'll get EAGAIN)
       if(dbi->state.compare_exchange(val, STATE_PENDING_ASLEEP)) {
         errno = 0;
-        int ret = syscall(SYS_futex, &dbi->state, FUTEX_WAIT, STATE_PENDING_ASLEEP,
-                          nullptr, nullptr, 0);
+        int ret = syscall(SYS_futex, &dbi->state, FUTEX_WAIT_PRIVATE,
+                          STATE_PENDING_ASLEEP, nullptr, nullptr, 0);
         // acceptable results are:
         //  ret==0 (_probably_ woken up by another thread, but have to check)
         //  errno=EINTR (_probably_ a spurious wakeup, have to check though)
@@ -317,7 +320,7 @@ namespace Realm {
 
 #if defined(REALM_ON_LINUX) && !defined(REALM_NO_USE_FUTEX)
     // tell kernel to wake up sleeper (or not, if we get there first)
-    int ret = syscall(SYS_futex, &dbi->state, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+    int ret = syscall(SYS_futex, &dbi->state, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
     assert(ret >= 0);
 #elif defined(REALM_ON_WINDOWS)
     // set the sleeper's event
@@ -1189,9 +1192,133 @@ namespace Realm {
     } else
       return false;
 #else
-    int ret = pthread_rwlock_trywrlock(rwlock);
+    int ret = pthread_rwlock_tryrdlock(rwlock);
     return (ret == 0);
 #endif
+  }
+
+  ////////////////////////////////////////////////////////////////////////
+  //
+  // class StripedRWLock
+  //
+
+  namespace {
+    // slot ids are handed out to threads on their first read acquire; a
+    //  thread remembers its id plus one, so that zero means "none yet"
+    std::atomic<unsigned> next_striped_slot_id(0);
+    thread_local unsigned striped_slot_id = 0;
+  } // namespace
+
+  StripedRWLock::StripedRWLock()
+    : writer_active(0)
+    , waiting_readers(0)
+    , writer_done(wait_mutex)
+  {
+    static_assert(sizeof(Slot) == 64, "reader slots must be a cache line apart");
+  }
+
+  StripedRWLock::~StripedRWLock()
+  {
+#ifdef DEBUG_REALM
+    for(unsigned i = 0; i < NUM_SLOTS; i++)
+      assert(slots[i].readers.load() == 0);
+    assert(writer_active.load() == 0);
+#endif
+  }
+
+  /*static*/ unsigned StripedRWLock::my_slot()
+  {
+    unsigned id = striped_slot_id;
+    if(id == 0) {
+      id = next_striped_slot_id.fetch_add(1) + 1;
+      striped_slot_id = id;
+    }
+    return (id - 1) % NUM_SLOTS;
+  }
+
+  unsigned StripedRWLock::rdlock()
+  {
+    const unsigned slot = my_slot();
+    Slot &s = slots[slot];
+    bool waiting = false;
+    while(true) {
+      // count ourselves in, then look for a writer - both with sequential
+      //  consistency so that this and the writer's announce-then-look can
+      //  not both miss each other (the writer does the same in wrlock)
+      s.readers.fetch_add(1, std::memory_order_seq_cst);
+      if(writer_active.load(std::memory_order_seq_cst) == 0) {
+        if(waiting)
+          waiting_readers.fetch_sub(1, std::memory_order_release);
+        return slot;
+      }
+      // a writer is waiting or working: get out of its way and wait for it,
+      //  but count ourselves as waiting so the next writer lets us in first
+      s.readers.fetch_sub(1, std::memory_order_release);
+      if(!waiting) {
+        waiting_readers.fetch_add(1, std::memory_order_seq_cst);
+        waiting = true;
+      }
+      wait_for_writer();
+    }
+  }
+
+  void StripedRWLock::rdunlock(unsigned slot)
+  {
+    slots[slot].readers.fetch_sub(1, std::memory_order_release);
+  }
+
+  void StripedRWLock::wait_for_writer()
+  {
+    // writers are short, so spin a little before sleeping
+    for(int i = 0; i < 256; i++) {
+      if(writer_active.load(std::memory_order_acquire) == 0)
+        return;
+      REALM_SPIN_YIELD();
+    }
+    AutoLock<Mutex> al(wait_mutex);
+    while(writer_active.load(std::memory_order_acquire) != 0)
+      writer_done.wait();
+  }
+
+  void StripedRWLock::wrlock()
+  {
+    writer_mutex.lock();
+    // readers that backed off for the previous writer go first, so that
+    //  back-to-back writers can not starve them (they are quick: each one
+    //  only has to count itself in)
+    {
+      int spins = 0;
+      while(waiting_readers.load(std::memory_order_seq_cst) != 0) {
+        if(++spins < 1024)
+          REALM_SPIN_YIELD();
+        else
+          Thread::yield();
+      }
+    }
+    // announce ourselves (new readers now wait), then wait for the readers
+    //  already counted in to leave
+    writer_active.store(1, std::memory_order_seq_cst);
+    for(unsigned i = 0; i < NUM_SLOTS; i++) {
+      int spins = 0;
+      while(slots[i].readers.load(std::memory_order_seq_cst) != 0) {
+        if(++spins < 1024)
+          REALM_SPIN_YIELD();
+        else
+          Thread::yield();
+      }
+    }
+  }
+
+  void StripedRWLock::wrunlock()
+  {
+    {
+      // the flag is cleared under wait_mutex so a reader can not check it,
+      //  miss the broadcast, and then sleep
+      AutoLock<Mutex> al(wait_mutex);
+      writer_active.store(0, std::memory_order_release);
+      writer_done.broadcast();
+    }
+    writer_mutex.unlock();
   }
 
 }; // namespace Realm

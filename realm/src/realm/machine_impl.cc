@@ -17,6 +17,8 @@
 
 #include "realm/machine_impl.h"
 
+#include <algorithm>
+
 #include "realm/realm_assert.h"
 #include "realm/logging.h"
 #include "realm/proc_impl.h"
@@ -28,10 +30,10 @@
 #include "realm/transfer/ib_memory.h"
 
 #ifdef REALM_ON_WINDOWS
-// TODO: clean up query cache code and renable!
-#define REALM_DISABLE_MACHINE_QUERY_CACHE
-
-static int lrand48() { return rand(); }
+// MSVC's rand() gives 15 bits where lrand48() gives 31; combine two draws so
+//  that an index into a long list (random() on a cached result) reaches every
+//  entry
+static int lrand48() { return (rand() << 15) | rand(); }
 #endif
 
 TYPE_IS_SERIALIZABLE(Realm::NodeAnnounceTag);
@@ -169,16 +171,26 @@ namespace Realm {
   bool MachineMemInfo::add_mem_mem_affinity(const Machine::MemoryMemoryAffinity &mma)
   {
     bool is_local = is_local_affinity(mma);
+    bool changed = false;
+    bool ours = false;
 
-    if(mma.m1 == m)
-      return mmas_out.add_affinity(mma.m2, mma, is_local);
-
-    if(mma.m2 == m)
-      return mmas_in.add_affinity(mma.m1, mma, is_local);
-
-    // shouldn't have been called!
-    abort();
-    return false;
+    // an affinity from this memory to itself goes in both maps, so that the
+    //  incoming map of every memory lists every source the outgoing maps know
+    if(mma.m1 == m) {
+      ours = true;
+      if(mmas_out.add_affinity(mma.m2, mma, is_local))
+        changed = true;
+    }
+    if(mma.m2 == m) {
+      ours = true;
+      if(mmas_in.add_affinity(mma.m1, mma, is_local))
+        changed = true;
+    }
+    if(!ours) {
+      // shouldn't have been called!
+      abort();
+    }
+    return changed;
   }
 
   ////////////////////////////////////////////////////////////////////////
@@ -470,7 +482,7 @@ namespace Realm {
   void MachineImpl::parse_node_announce_data(int node_id, const void *args, size_t arglen,
                                              bool remote)
   {
-    AutoLock<> al(mutex);
+    StripedRWLock::AutoWriterLock al(mutex);
 
     REALM_ASSERT(node_id <= Network::max_node_id);
     Node &n = runtime_impl->nodes[node_id];
@@ -644,8 +656,7 @@ namespace Realm {
 
   void MachineImpl::get_all_memories(std::set<Memory> &mset) const
   {
-    // TODO: consider using a reader/writer lock here instead
-    AutoLock<> al(mutex);
+    StripedRWLock::AutoReaderLock al(mutex);
 #ifdef USE_OLD_AFFINITIES
     for(std::vector<Machine::ProcessorMemoryAffinity>::const_iterator it =
             proc_mem_affinities.begin();
@@ -653,19 +664,21 @@ namespace Realm {
       mset.insert((*it).m);
     }
 #else
+    // the maps are in id order and the caller's set is usually empty, so an
+    //  insert at the end is amortized constant per element (a wrong hint only
+    //  costs the usual search); the same in the other accessors below
     for(std::map<NodeID, MachineNodeInfo *>::const_iterator it = nodeinfos.begin();
         it != nodeinfos.end(); ++it)
       for(std::map<Memory, MachineMemInfo *>::const_iterator it2 =
               it->second->mems.begin();
           it2 != it->second->mems.end(); ++it2)
-        mset.insert(it2->first);
+        mset.insert(mset.end(), it2->first);
 #endif
   }
 
   void MachineImpl::get_all_processors(std::set<Processor> &pset) const
   {
-    // TODO: consider using a reader/writer lock here instead
-    AutoLock<> al(mutex);
+    StripedRWLock::AutoReaderLock al(mutex);
 #ifdef USE_OLD_AFFINITIES
     for(std::vector<Machine::ProcessorMemoryAffinity>::const_iterator it =
             proc_mem_affinities.begin();
@@ -678,7 +691,7 @@ namespace Realm {
       for(std::map<Processor, MachineProcInfo *>::const_iterator it2 =
               it->second->procs.begin();
           it2 != it->second->procs.end(); ++it2)
-        pset.insert(it2->first);
+        pset.insert(pset.end(), it2->first);
 #endif
   }
 
@@ -703,8 +716,7 @@ namespace Realm {
 
   void MachineImpl::get_local_processors(std::set<Processor> &pset) const
   {
-    // TODO: consider using a reader/writer lock here instead
-    AutoLock<> al(mutex);
+    StripedRWLock::AutoReaderLock al(mutex);
 #ifdef USE_OLD_AFFINITIES
     for(std::vector<Machine::ProcessorMemoryAffinity>::const_iterator it =
             proc_mem_affinities.begin();
@@ -718,15 +730,14 @@ namespace Realm {
     REALM_ASSERT(mynode != nullptr);
     for(std::map<Processor, MachineProcInfo *>::const_iterator it = mynode->procs.begin();
         it != mynode->procs.end(); ++it)
-      pset.insert(it->first);
+      pset.insert(pset.end(), it->first);
 #endif
   }
 
   void MachineImpl::get_local_processors_by_kind(std::set<Processor> &pset,
                                                  Processor::Kind kind) const
   {
-    // TODO: consider using a reader/writer lock here instead
-    AutoLock<> al(mutex);
+    StripedRWLock::AutoReaderLock al(mutex);
 #ifdef USE_OLD_AFFINITIES
     for(std::vector<Machine::ProcessorMemoryAffinity>::const_iterator it =
             proc_mem_affinities.begin();
@@ -745,7 +756,7 @@ namespace Realm {
     if(it != mynode->proc_by_kind.end())
       for(std::map<Processor, MachineProcInfo *>::const_iterator it2 = it->second.begin();
           it2 != it->second.end(); ++it2)
-        pset.insert(it2->first);
+        pset.insert(pset.end(), it2->first);
 #endif
   }
 
@@ -753,8 +764,7 @@ namespace Realm {
   void MachineImpl::get_visible_memories(Processor p, std::set<Memory> &mset,
                                          bool local_only) const
   {
-    // TODO: consider using a reader/writer lock here instead
-    AutoLock<> al(mutex);
+    StripedRWLock::AutoReaderLock al(mutex);
 #ifdef USE_OLD_AFFINITIES
     for(std::vector<Machine::ProcessorMemoryAffinity>::const_iterator it =
             proc_mem_affinities.begin();
@@ -775,7 +785,7 @@ namespace Realm {
     for(std::map<Memory, Machine::ProcessorMemoryAffinity *>::const_iterator it2 =
             pmas.begin();
         it2 != pmas.end(); ++it2)
-      mset.insert(it2->first);
+      mset.insert(mset.end(), it2->first);
 #endif
   }
 
@@ -783,8 +793,7 @@ namespace Realm {
   void MachineImpl::get_visible_memories(Memory m, std::set<Memory> &mset,
                                          bool local_only) const
   {
-    // TODO: consider using a reader/writer lock here instead
-    AutoLock<> al(mutex);
+    StripedRWLock::AutoReaderLock al(mutex);
 #ifdef USE_OLD_AFFINITIES
     for(std::vector<Machine::MemoryMemoryAffinity>::const_iterator it =
             mem_mem_affinities.begin();
@@ -814,15 +823,17 @@ namespace Realm {
       for(std::map<Memory, Machine::MemoryMemoryAffinity *>::const_iterator it2 =
               mmas.begin();
           it2 != mmas.end(); ++it2)
-        mset.insert(it2->first);
+        mset.insert(mset.end(), it2->first);
     }
     {
+      // the incoming affinities interleave with the outgoing ones above, so
+      //  the hint is only sometimes right here
       const std::map<Memory, Machine::MemoryMemoryAffinity *> &mmas =
           (local_only ? it->second->mmas_in.local : it->second->mmas_in.all);
       for(std::map<Memory, Machine::MemoryMemoryAffinity *>::const_iterator it2 =
               mmas.begin();
           it2 != mmas.end(); ++it2)
-        mset.insert(it2->first);
+        mset.insert(mset.end(), it2->first);
     }
 #endif
   }
@@ -831,8 +842,7 @@ namespace Realm {
   void MachineImpl::get_shared_processors(Memory m, std::set<Processor> &pset,
                                           bool local_only) const
   {
-    // TODO: consider using a reader/writer lock here instead
-    AutoLock<> al(mutex);
+    StripedRWLock::AutoReaderLock al(mutex);
 #ifdef USE_OLD_AFFINITIES
     for(std::vector<Machine::ProcessorMemoryAffinity>::const_iterator it =
             proc_mem_affinities.begin();
@@ -852,12 +862,13 @@ namespace Realm {
     for(std::map<Processor, Machine::ProcessorMemoryAffinity *>::const_iterator it2 =
             pmas.begin();
         it2 != pmas.end(); ++it2)
-      pset.insert(it2->first);
+      pset.insert(pset.end(), it2->first);
 #endif
   }
 
   bool MachineImpl::get_process_info(Processor p, Machine::ProcessInfo *info) const
   {
+    StripedRWLock::AutoReaderLock al(mutex);
     MachineNodeInfo *node_info = get_nodeinfo(p);
     if(!node_info) {
       return false;
@@ -873,48 +884,45 @@ namespace Realm {
   bool MachineImpl::has_affinity(Processor p, Memory m,
                                  Machine::AffinityDetails *details /*= 0*/) const
   {
-    // TODO: consider using a reader/writer lock here instead
-    AutoLock<> al(mutex);
-    for(std::vector<Machine::ProcessorMemoryAffinity>::const_iterator it =
-            proc_mem_affinities.begin();
-        it != proc_mem_affinities.end(); it++) {
-      if(it->p != p)
-        continue;
-      if(it->m != m)
-        continue;
-      if(details) {
-        details->bandwidth = it->bandwidth;
-        details->latency = it->latency;
-      }
-      return true;
+    StripedRWLock::AutoReaderLock al(mutex);
+    // indexed lookup: node -> processor -> memory
+    const MachineNodeInfo *ni = get_nodeinfo(p);
+    if(!ni)
+      return false;
+    std::map<Processor, MachineProcInfo *>::const_iterator it = ni->procs.find(p);
+    if(it == ni->procs.end())
+      return false;
+    std::map<Memory, Machine::ProcessorMemoryAffinity *>::const_iterator it2 =
+        it->second->pmas.all.find(m);
+    if(it2 == it->second->pmas.all.end())
+      return false;
+    if(details) {
+      details->bandwidth = it2->second->bandwidth;
+      details->latency = it2->second->latency;
     }
-    return false;
+    return true;
   }
 
   bool MachineImpl::has_affinity(Memory m1, Memory m2,
                                  Machine::AffinityDetails *details /*= 0*/) const
   {
-    // TODO: consider using a reader/writer lock here instead
-    AutoLock<> al(mutex);
-
-    MachineNodeInfo *nodeInfo = get_nodeinfo(m1);
-    if(nodeInfo == nullptr) {
+    StripedRWLock::AutoReaderLock al(mutex);
+    // indexed lookup: node -> memory -> memory (must not insert into the maps)
+    const MachineNodeInfo *ni = get_nodeinfo(m1);
+    if(!ni)
       return false;
-    }
-    MachineMemInfo *memInfo = nodeInfo->mems[m1];
-    if(memInfo == nullptr) {
+    std::map<Memory, MachineMemInfo *>::const_iterator it = ni->mems.find(m1);
+    if(it == ni->mems.end())
       return false;
+    std::map<Memory, Machine::MemoryMemoryAffinity *>::const_iterator it2 =
+        it->second->mmas_out.all.find(m2);
+    if(it2 == it->second->mmas_out.all.end())
+      return false;
+    if(details) {
+      details->bandwidth = it2->second->bandwidth;
+      details->latency = it2->second->latency;
     }
-    std::map<Memory, Machine::MemoryMemoryAffinity *>::const_iterator it =
-        memInfo->mmas_out.all.find(m2);
-    if(it != memInfo->mmas_out.all.end()) {
-      if(details != nullptr) {
-        details->bandwidth = it->second->bandwidth;
-        details->latency = it->second->latency;
-      }
-      return true;
-    }
-    return false;
+    return true;
   }
 
   int MachineImpl::get_proc_mem_affinity(
@@ -922,12 +930,19 @@ namespace Realm {
       Processor restrict_proc /*= Processor::NO_PROC*/,
       Memory restrict_memory /*= Memory::NO_MEMORY*/, bool local_only /*= true*/) const
   {
+    StripedRWLock::AutoReaderLock al(mutex);
+    return get_proc_mem_affinity_unlocked(result, restrict_proc, restrict_memory,
+                                          local_only);
+  }
+
+  int MachineImpl::get_proc_mem_affinity_unlocked(
+      std::vector<Machine::ProcessorMemoryAffinity> &result, Processor restrict_proc,
+      Memory restrict_memory, bool local_only) const
+  {
     int count = 0;
     result.clear();
 
     {
-      // TODO: consider using a reader/writer lock here instead
-      AutoLock<> al(mutex);
 #ifdef USE_OLD_AFFINITIES
       for(std::vector<Machine::ProcessorMemoryAffinity>::const_iterator it =
               proc_mem_affinities.begin();
@@ -1019,14 +1034,21 @@ namespace Realm {
       Memory restrict_mem1 /*= Memory::NO_MEMORY*/,
       Memory restrict_mem2 /*= Memory::NO_MEMORY*/, bool local_only /*= true*/) const
   {
+    StripedRWLock::AutoReaderLock al(mutex);
+    return get_mem_mem_affinity_unlocked(result, restrict_mem1, restrict_mem2,
+                                         local_only);
+  }
+
+  int MachineImpl::get_mem_mem_affinity_unlocked(
+      std::vector<Machine::MemoryMemoryAffinity> &result, Memory restrict_mem1,
+      Memory restrict_mem2, bool local_only) const
+  {
     // Clear the vector in case it has old data
     result.clear();
 
     int count = 0;
 
     {
-      // TODO: consider using a reader/writer lock here instead
-      AutoLock<> al(mutex);
       if(restrict_mem1.exists()) {
         const MachineNodeInfo *nm1 = get_nodeinfo(restrict_mem1);
         if(!nm1)
@@ -1102,7 +1124,7 @@ namespace Realm {
                                           bool lock_held /*= false*/)
   {
     if(!lock_held)
-      mutex.lock();
+      mutex.wrlock();
 
     proc_mem_affinities.push_back(pma);
 
@@ -1126,18 +1148,18 @@ namespace Realm {
     }
     invalidate_query_caches();
     if(!lock_held)
-      mutex.unlock();
+      mutex.wrunlock();
   }
 
   void MachineImpl::add_subscription(Machine::MachineUpdateSubscriber *subscriber)
   {
-    AutoLock<> al(mutex);
+    StripedRWLock::AutoWriterLock al(mutex);
     subscribers.insert(subscriber);
   }
 
   void MachineImpl::remove_subscription(Machine::MachineUpdateSubscriber *subscriber)
   {
-    AutoLock<> al(mutex);
+    StripedRWLock::AutoWriterLock al(mutex);
     subscribers.erase(subscriber);
   }
 
@@ -1167,14 +1189,16 @@ namespace Realm {
 
   void MachineImpl::update_kind_maps(void)
   {
+    StripedRWLock::AutoWriterLock al(mutex);
     for(std::pair<const int, Realm::MachineNodeInfo *> &node_info : nodeinfos) {
       node_info.second->update_kind_maps();
     }
+    invalidate_query_caches();
   }
 
   void MachineImpl::enumerate_mem_mem_affinities(void)
   {
-    AutoLock<> al(mutex);
+    StripedRWLock::AutoWriterLock al(mutex);
     // This only enumerates the local-local, local-remote, and remote-local
     // memory affinities to save on cache space
     Realm::MachineNodeInfo *src_nodeInfo = nodeinfos[Network::my_node_id];
@@ -1215,7 +1239,7 @@ namespace Realm {
                                      bool lock_held /*= false*/)
   {
     if(!lock_held) {
-      mutex.lock();
+      mutex.wrlock();
     }
     MachineNodeInfo *&ptr = nodeinfos[node_id];
     if(!ptr) {
@@ -1226,37 +1250,66 @@ namespace Realm {
       abort();
     }
     if(!lock_held) {
-      mutex.unlock();
+      mutex.wrunlock();
     }
   }
 
   void MachineImpl::invalidate_query_caches()
   {
-#ifndef REALM_DISABLE_MACHINE_QUERY_CACHE
-    while(!__sync_bool_compare_and_swap(&MemoryQueryImpl::init, 0, 1))
-      continue;
-    __sync_fetch_and_add(&MemoryQueryImpl::cache_invalid_count, 1);
-    (void)__sync_val_compare_and_swap(&MemoryQueryImpl::global_valid_cache, 1, 0);
-    __sync_sub_and_fetch(&MemoryQueryImpl::init, 1);
-    log_query.debug(
-        "invalidate_query_caches MemoryQueryImpl::cache_invalid_count = %d \n",
-        MemoryQueryImpl::cache_invalid_count);
-    while(!__sync_bool_compare_and_swap(&ProcessorQueryImpl::init, 0, 1))
-      continue;
-    __sync_fetch_and_add(&ProcessorQueryImpl::cache_invalid_count, 1);
-    (void)__sync_val_compare_and_swap(&ProcessorQueryImpl::global_valid_cache, 1, 0);
-    __sync_sub_and_fetch(&ProcessorQueryImpl::init, 1);
-    log_query.debug("invalidate_query_caches complete "
-                    "ProcessorQueryImpl::cache_invalid_count = %d \n",
-                    ProcessorQueryImpl::cache_invalid_count);
-#endif
+    // bump the generations: every published snapshot and every list a query
+    // is attached to becomes stale, and the next query that can use the cache
+    // rebuilds it. Nothing to lock - readers only ever compare generations.
+    // The per-query best-affinity lists are stamped with the generation too,
+    // so this happens whether or not the shared cache is in use.
+    MemoryQueryImpl::cache_invalid_count.fetch_add(1);
+    ProcessorQueryImpl::cache_invalid_count.fetch_add(1);
   }
 
   void cleanup_query_caches()
   {
-    MemoryQueryImpl::_mem_cache.clear();
-    ProcessorQueryImpl::_proc_cache.clear();
-    ProcessorQueryImpl::_proc_cache_affinity.clear();
+    // runtime shutdown: the snapshots go away, so no query may be executed
+    //  after this (a query object may still be destroyed - that does not
+    //  touch the list it is attached to)
+    MemoryQueryImpl::kind_cache.cleanup();
+    MemoryQueryImpl::affinity_cache.cleanup();
+    ProcessorQueryImpl::kind_cache.cleanup();
+    ProcessorQueryImpl::affinity_cache.cleanup();
+  }
+
+  ////////////////////////////////////////////////////////////////////////
+  //
+  // class QueryCacheSlot<S>
+  //
+
+  template <typename S>
+  const S *QueryCacheSlot<S>::install(S *built, unsigned live_generation)
+  {
+    AutoLock<Mutex> al(mutex);
+    const S *cur = current.load();
+    if(cur && (cur->generation == built->generation)) {
+      delete built; // somebody beat us to it - nobody has seen ours
+      return cur;
+    }
+    if(built->generation != live_generation) {
+      delete built; // the machine changed while this was being built
+      return nullptr;
+    }
+    // 'cur' (if any) is older, but queries may still point into it
+    if(cur)
+      retired.push_back(cur);
+    current.store_release(built);
+    return built;
+  }
+
+  template <typename S>
+  void QueryCacheSlot<S>::cleanup(void)
+  {
+    AutoLock<Mutex> al(mutex);
+    const S *cur = current.exchange(nullptr);
+    delete cur;
+    for(const S *s : retired)
+      delete s;
+    retired.clear();
   }
 
   ////////////////////////////////////////////////////////////////////////
@@ -1304,6 +1357,13 @@ namespace Realm {
     return *this;
   }
 
+  Machine::ProcessorQuery &Machine::ProcessorQuery::address_space(AddressSpace a)
+  {
+    impl = ((ProcessorQueryImpl *)impl)->writeable_reference();
+    ((ProcessorQueryImpl *)impl)->restrict_to_node(a);
+    return *this;
+  }
+
   Machine::ProcessorQuery &Machine::ProcessorQuery::same_address_space_as(Processor p)
   {
     impl = ((ProcessorQueryImpl *)impl)->writeable_reference();
@@ -1314,7 +1374,7 @@ namespace Realm {
   Machine::ProcessorQuery &Machine::ProcessorQuery::same_address_space_as(Memory m)
   {
     impl = ((ProcessorQueryImpl *)impl)->writeable_reference();
-    ((ProcessorQueryImpl *)impl)->restrict_to_node(ID(m).proc_owner_node());
+    ((ProcessorQueryImpl *)impl)->restrict_to_node(ID(m).memory_owner_node());
     return *this;
   }
 
@@ -1331,6 +1391,8 @@ namespace Realm {
       ((ProcessorQueryImpl *)impl)->set_cached_mem(m);
     else
       ((ProcessorQueryImpl *)impl)->reset_cached_mem();
+    // and otherwise the memory's own affinity map
+    ((ProcessorQueryImpl *)impl)->add_anchor_mem(m, min_bandwidth, max_latency);
     return *this;
   }
 
@@ -1353,6 +1415,9 @@ namespace Realm {
         ProcessorQueryImpl::BestAffinityCostFn{m, bandwidth_weight, latency_weight};
 
     impl_ptr->reset_cached_mem();
+    // any result computed so far (e.g. the plain by-kind list) no longer
+    //  describes this query
+    impl_ptr->reset_cached_list();
     return *this;
   }
 
@@ -1368,6 +1433,10 @@ namespace Realm {
 
   Processor Machine::ProcessorQuery::next(Processor after) const
   {
+    // nothing follows "no processor" on either path (next_match() checks too,
+    //  so the cache and a walk agree)
+    if(!after.exists())
+      return Processor::NO_PROC;
     if(Config::use_machine_query_cache)
       return ((ProcessorQueryImpl *)impl)->cache_next(after);
     return ((ProcessorQueryImpl *)impl)->next_match(after);
@@ -1420,6 +1489,13 @@ namespace Realm {
     return *this;
   }
 
+  Machine::MemoryQuery &Machine::MemoryQuery::address_space(AddressSpace a)
+  {
+    impl = ((MemoryQueryImpl *)impl)->writeable_reference();
+    ((MemoryQueryImpl *)impl)->restrict_to_node(a);
+    return *this;
+  }
+
   Machine::MemoryQuery &Machine::MemoryQuery::same_address_space_as(Processor p)
   {
     impl = ((MemoryQueryImpl *)impl)->writeable_reference();
@@ -1441,6 +1517,19 @@ namespace Realm {
     impl = ((MemoryQueryImpl *)impl)->writeable_reference();
     ((MemoryQueryImpl *)impl)
         ->add_predicate(new MemoryHasMemAffinityPredicate(m, min_bandwidth, max_latency));
+    // the shared by-memory lists serve the plain predicate; the memory's own
+    //  incoming map serves the others. The model holds the edges into a
+    //  memory on another node from this node's few memories only
+    //  (enumerate_mem_mem_affinities), and into a local memory from every
+    //  memory with a path to it: the whole machine for a memory the network
+    //  writes into, this node's memories for one it does not. Scanning that
+    //  map costs no more per entry than a walk, so every target anchors, "no
+    //  memory" included: nothing has an affinity to it
+    if(!min_bandwidth && !max_latency)
+      ((MemoryQueryImpl *)impl)->set_cached_mem(m);
+    else
+      ((MemoryQueryImpl *)impl)->reset_cached_mem();
+    ((MemoryQueryImpl *)impl)->add_anchor_mem(m, min_bandwidth, max_latency);
     return *this;
   }
 
@@ -1463,6 +1552,8 @@ namespace Realm {
     impl_ptr->best_mem_affinity_cost =
         MemoryQueryImpl::BestMemAffinityCostFn{m, bandwidth_weight, latency_weight};
 
+    // any result computed so far no longer describes this query
+    impl_ptr->reset_cached_list();
     return *this;
   }
 
@@ -1474,6 +1565,7 @@ namespace Realm {
     ((MemoryQueryImpl *)impl)
         ->add_predicate(
             new MemoryHasProcAffinityPredicate(p, min_bandwidth, max_latency));
+    ((MemoryQueryImpl *)impl)->set_anchor_proc(p, min_bandwidth, max_latency);
     return *this;
   }
 
@@ -1496,6 +1588,8 @@ namespace Realm {
     impl_ptr->best_proc_affinity_cost =
         MemoryQueryImpl::BestProcAffinityCostFn{p, bandwidth_weight, latency_weight};
 
+    // any result computed so far no longer describes this query
+    impl_ptr->reset_cached_list();
     return *this;
   }
 
@@ -1518,6 +1612,8 @@ namespace Realm {
 
   Memory Machine::MemoryQuery::next(Memory after) const
   {
+    if(!after.exists())
+      return Memory::NO_MEMORY; // see ProcessorQuery::next
     if(Config::use_machine_query_cache)
       return ((MemoryQueryImpl *)impl)->cache_next(after);
     return ((MemoryQueryImpl *)impl)->next_match(after);
@@ -1536,14 +1632,13 @@ namespace Realm {
   ProcessorHasAffinityPredicate::ProcessorHasAffinityPredicate(Memory _memory,
                                                                unsigned _min_bandwidth,
                                                                unsigned _max_latency)
-    : memory(_memory)
-    , min_bandwidth(_min_bandwidth)
-    , max_latency(_max_latency)
+    : anchor{_memory, _min_bandwidth, _max_latency}
   {}
 
   ProcQueryPredicate *ProcessorHasAffinityPredicate::clone(void) const
   {
-    return new ProcessorHasAffinityPredicate(memory, min_bandwidth, max_latency);
+    return new ProcessorHasAffinityPredicate(anchor.target, anchor.min_bandwidth,
+                                             anchor.max_latency);
   }
 
   bool ProcessorHasAffinityPredicate::matches_predicate(const MachineImpl *machine,
@@ -1552,22 +1647,22 @@ namespace Realm {
   {
 #ifdef USE_OLD_AFFINITIES
     Machine::AffinityDetails details;
-    if(!machine->has_affinity(thing, memory, &details))
+    if(!machine->has_affinity(thing, anchor.target, &details))
       return false;
-    if((min_bandwidth != 0) && (details.bandwidth < min_bandwidth))
+    if((anchor.min_bandwidth != 0) && (details.bandwidth < anchor.min_bandwidth))
       return false;
-    if((max_latency != 0) && (details.latency > max_latency))
+    if((anchor.max_latency != 0) && (details.latency > anchor.max_latency))
       return false;
     return true;
 #else
     REALM_ASSERT(info != 0);
     std::map<Memory, Machine::ProcessorMemoryAffinity *>::const_iterator it =
-        info->pmas.all.find(memory);
+        info->pmas.all.find(anchor.target);
     if(it == info->pmas.all.end())
       return false;
-    if((min_bandwidth != 0) && (it->second->bandwidth < min_bandwidth))
+    if((anchor.min_bandwidth != 0) && (it->second->bandwidth < anchor.min_bandwidth))
       return false;
-    if((max_latency != 0) && (it->second->latency > max_latency))
+    if((anchor.max_latency != 0) && (it->second->latency > anchor.max_latency))
       return false;
     return true;
 #endif
@@ -1582,13 +1677,9 @@ namespace Realm {
   //
   // class ProcessorQueryImpl
   //
-  unsigned int ProcessorQueryImpl::init = 0;
-  unsigned int ProcessorQueryImpl::cache_invalid_count = 0;
-  bool ProcessorQueryImpl::global_valid_cache = true;
-
-  std::map<Processor::Kind, std::vector<Processor>> ProcessorQueryImpl::_proc_cache;
-  std::map<Processor::Kind, std::map<Memory, std::vector<Processor>>>
-      ProcessorQueryImpl::_proc_cache_affinity;
+  atomic<unsigned int> ProcessorQueryImpl::cache_invalid_count(0);
+  QueryCacheSlot<ProcessorQueryImpl::KindCache> ProcessorQueryImpl::kind_cache;
+  QueryCacheSlot<ProcessorQueryImpl::AffinityCache> ProcessorQueryImpl::affinity_cache;
 
   ProcessorQueryImpl::ProcessorQueryImpl(const Machine &_machine)
     : ProcessorQueryImpl(static_cast<const MachineImpl *>(_machine.impl))
@@ -1597,41 +1688,29 @@ namespace Realm {
   ProcessorQueryImpl::ProcessorQueryImpl(const MachineImpl *_machine_impl)
     : references(1)
     , machine(_machine_impl)
-    , is_restricted_node(false)
-    , is_restricted_kind(false)
-    , cached_mem(Memory::NO_MEMORY)
-    , is_cached_mem(false)
-    , shared_cached_list(false)
-    , valid_cache(false)
-    , cur_cached_list(nullptr)
-    , invalid_count(cache_invalid_count)
+    , conflict(false)
+    , attached(nullptr)
   {}
 
+  // a copy is only ever made to refine a shared query (writeable_reference),
+  //  and every refinement drops the attached list, so it is not copied: the
+  //  source's best-affinity lists stay with the source
   ProcessorQueryImpl::ProcessorQueryImpl(const ProcessorQueryImpl &copy_from)
     : references(1)
     , machine(copy_from.machine)
-    , is_restricted_node(copy_from.is_restricted_node)
     , restricted_node_id(copy_from.restricted_node_id)
-    , is_restricted_kind(copy_from.is_restricted_kind)
     , restricted_kind(copy_from.restricted_kind)
+    , conflict(copy_from.conflict)
     , best_affinity_cost(copy_from.best_affinity_cost)
     , cached_mem(copy_from.cached_mem)
-    , is_cached_mem(copy_from.is_cached_mem)
-    , shared_cached_list(copy_from.shared_cached_list)
-    , valid_cache(copy_from.valid_cache)
-    , cur_cached_list(copy_from.cur_cached_list)
-    , invalid_count(copy_from.invalid_count)
+    , anchor_mem(copy_from.anchor_mem)
+    , attached(nullptr)
   {
     predicates.reserve(copy_from.predicates.size());
     for(std::vector<ProcQueryPredicate *>::const_iterator it =
             copy_from.predicates.begin();
         it != copy_from.predicates.end(); it++)
       predicates.push_back((*it)->clone());
-
-    if(!shared_cached_list) {
-      cur_cached_list = NULL;
-      valid_cache = false;
-    }
   }
 
   ProcessorQueryImpl::~ProcessorQueryImpl(void)
@@ -1640,27 +1719,23 @@ namespace Realm {
     for(std::vector<ProcQueryPredicate *>::iterator it = predicates.begin();
         it != predicates.end(); it++)
       delete *it;
-
-    if(!shared_cached_list && cur_cached_list) {
-      delete cur_cached_list;
-      cur_cached_list = NULL;
-    }
   }
 
   void ProcessorQueryImpl::add_reference(void) { references.fetch_add(1); }
 
   void ProcessorQueryImpl::remove_reference(void)
   {
-    int left = references.fetch_sub(1) - 1;
+    // acquire/release: another holder's last use of this object must be
+    //  complete before it is deleted (or, below, modified in place)
+    int left = references.fetch_sub_acqrel(1) - 1;
     if(left == 0)
       delete this;
   }
 
   ProcessorQueryImpl *ProcessorQueryImpl::writeable_reference(void)
   {
-    // safe to test without an atomic because we are a reference, and if the count is 1,
-    //  there can be no others
-    if(references.load() == 1) {
+    // we hold a reference, so a count of 1 means there are no others
+    if(references.load_acquire() == 1) {
       return this;
     } else {
       ProcessorQueryImpl *copy = new ProcessorQueryImpl(*this);
@@ -1669,436 +1744,750 @@ namespace Realm {
     }
   }
 
-  void ProcessorQueryImpl::restrict_to_node(int new_node_id)
+  void ProcessorQueryImpl::restrict_to_node(AddressSpace new_node_id)
   {
-    // attempts to restrict to two different nodes results in no possible match
-    if(is_restricted_node && (new_node_id != restricted_node_id)) {
-      restricted_node_id = -1;
-    } else {
-      is_restricted_node = true;
+    // attempts to restrict to two different nodes, or to a node no id can
+    //  name, result in no possible match
+    if((new_node_id > ID::MAX_NODE_ID) ||
+       (restricted_node_id && (new_node_id != *restricted_node_id)))
+      conflict = true;
+    else
       restricted_node_id = new_node_id;
-    }
     // any constraint to processor query will invalidate cached list
-    if(valid_cache && cur_cached_list) {
-      delete cur_cached_list;
-      cur_cached_list = NULL;
-    }
-    valid_cache = false;
+    reset_cached_list();
   }
 
   void ProcessorQueryImpl::restrict_to_kind(Processor::Kind new_kind)
   {
-    // attempts to restrict to two different kind results in no possible match
-    // (use node restriction to enforce this)
-    if(is_restricted_kind && (new_kind != restricted_kind)) {
-      is_restricted_node = true;
-      restricted_node_id = -1;
-    } else {
-      is_restricted_kind = true;
+    // attempts to restrict to two different kinds result in no possible match
+    if(restricted_kind && (new_kind != *restricted_kind))
+      conflict = true;
+    else
       restricted_kind = new_kind;
-    }
-    if(valid_cache && cur_cached_list) {
-      delete cur_cached_list;
-      cur_cached_list = NULL;
-    }
-    valid_cache = false;
+    reset_cached_list();
   }
 
   void ProcessorQueryImpl::add_predicate(ProcQueryPredicate *pred)
   {
     // a writer is always unique, so no need for mutexes
     predicates.push_back(pred);
-    if(valid_cache && cur_cached_list) {
-      delete cur_cached_list;
-      cur_cached_list = NULL;
-    }
-    valid_cache = false;
+    reset_cached_list();
   }
 
-  Processor ProcessorQueryImpl::next(Processor after)
-  {
-    Processor nextp = Processor::NO_PROC;
+  // Cached result lists are sorted by id, and ids order by owning node
+  //  before anything else, so the entries one node owns form a contiguous
+  //  run. These answer a node-restricted query from such a list the way a
+  //  walk of the machine would (an unrestricted query reads the list
+  //  directly, and a conflicting query's list is empty: see
+  //  shared_cache_covers and build_own_list).
+  namespace {
+    inline unsigned owner_node(Processor p) { return ID(p).proc_owner_node(); }
+    inline unsigned owner_node(Memory m) { return ID(m).memory_owner_node(); }
 
-    if(cur_cached_list == NULL) {
-      log_query.fatal() << "cur_cached_list is null";
-      abort();
+    template <typename T>
+    typename std::vector<T>::const_iterator run_begin(const std::vector<T> &items,
+                                                      unsigned node)
+    {
+      return std::lower_bound(items.begin(), items.end(), node,
+                              [](const T &t, unsigned n) { return owner_node(t) < n; });
     }
-    if(!cur_cached_list)
-      return nextp;
-    if(!cur_cached_list->size())
-      return nextp;
-    if(cur_cached_list->front() == after)
-      cur_index = 1;
-    else {
-      if((cur_cached_list->at(cur_index) != after) &&
-         (cur_index < cur_cached_list->size())) {
-        log_query.fatal() << "cur_cached_list: inconsistent state";
-        abort();
-      }
-      ++cur_index;
+
+    template <typename T>
+    typename std::vector<T>::const_iterator
+    run_end(const std::vector<T> &items, typename std::vector<T>::const_iterator from,
+            unsigned node)
+    {
+      return std::upper_bound(from, items.end(), node,
+                              [](unsigned n, const T &t) { return n < owner_node(t); });
     }
-    if(cur_index < cur_cached_list->size())
-      nextp = cur_cached_list->at(cur_index);
-    return nextp;
+
+    template <typename T>
+    size_t run_size(const std::vector<T> &items, AddressSpace node)
+    {
+      typename std::vector<T>::const_iterator b = run_begin(items, node);
+      return run_end(items, b, node) - b;
+    }
+
+    // Iteration hint: next(after) is nearly always called with what the
+    //  previous first() or next() on this thread returned, so each thread
+    //  remembers which list it last stepped through and where. The hint is
+    //  only compared, never dereferenced: a hit is confirmed by reading the
+    //  live list at the remembered index, which is right even if the
+    //  remembered list has since been freed and its address reused, because
+    //  ids are unique and a sorted list holds 'after' at one position at most.
+    //  So an in-order step costs a few comparisons, any other step the binary
+    //  search, and no shared memory is written either way
+    struct IterationHint {
+      const void *list;
+      size_t index;
+    };
+    thread_local IterationHint iteration_hint = {nullptr, 0};
+
+    // how the calls on this thread were answered, for tests: a walk is a pass
+    //  over the whole machine model, an anchored pass one over a single
+    //  affinity map, of which it examines some entries, the one that ends a
+    //  node's run included (see ProcessorQueryImpl::walk_count)
+    thread_local unsigned long proc_walks = 0;
+    thread_local unsigned long proc_anchored = 0;
+    thread_local unsigned long proc_anchored_visits = 0;
+    thread_local unsigned long mem_walks = 0;
+    thread_local unsigned long mem_anchored = 0;
+    thread_local unsigned long mem_anchored_visits = 0;
+
+    template <typename T>
+    inline void hint_position(const std::vector<T> &items, size_t index)
+    {
+      iteration_hint.list = &items;
+      iteration_hint.index = index;
+    }
+
+    // the binary search behind a hint miss, kept out of line so that the hit
+    //  path inlines into every next()
+    template <typename T>
+    REALM_ATTR_NOINLINE(size_t search_index(const std::vector<T> &items, T after));
+
+    template <typename T>
+    size_t search_index(const std::vector<T> &items, T after)
+    {
+      return std::upper_bound(items.begin(), items.end(), after) - items.begin();
+    }
+
+    // the index of the first entry of 'items' greater than 'after'
+    template <typename T>
+    inline size_t successor_index(const std::vector<T> &items, T after)
+    {
+      const void *hint_list = iteration_hint.list;
+      const size_t hint_index = iteration_hint.index;
+      size_t i;
+      if((hint_list == &items) && (hint_index < items.size()) &&
+         (items[hint_index] == after))
+        i = hint_index + 1;
+      else
+        i = search_index(items, after);
+      hint_position(items, i);
+      return i;
+    }
+
+    template <typename T>
+    inline T successor(const std::vector<T> &items, T after, T none)
+    {
+      const size_t i = successor_index(items, after);
+      return (i < items.size()) ? items[i] : none;
+    }
+
+    template <typename T>
+    T first_in_run(const std::vector<T> &items, AddressSpace node, T none)
+    {
+      typename std::vector<T>::const_iterator it = run_begin(items, node);
+      hint_position(items, it - items.begin());
+      return ((it != items.end()) && (owner_node(*it) == node)) ? *it : none;
+    }
+
+    template <typename T>
+    T random_in_run(const std::vector<T> &items, AddressSpace node, T none)
+    {
+      typename std::vector<T>::const_iterator b = run_begin(items, node);
+      typename std::vector<T>::const_iterator e = run_end(items, b, node);
+      return (b == e) ? none : b[lrand48() % (e - b)];
+    }
+
+    // the successor of 'after' within the run; like the walk, an 'after' on
+    //  another node has no successor
+    template <typename T>
+    inline T next_in_run(const std::vector<T> &items, T after, AddressSpace node, T none)
+    {
+      if(owner_node(after) != node)
+        return none;
+      const size_t i = successor_index(items, after);
+      return ((i < items.size()) && (owner_node(items[i]) == node)) ? items[i] : none;
+    }
+  } // namespace
+
+  /*static*/ unsigned long ProcessorQueryImpl::walk_count(void) { return proc_walks; }
+  /*static*/ unsigned long ProcessorQueryImpl::anchored_count(void)
+  {
+    return proc_anchored;
+  }
+  /*static*/ unsigned long ProcessorQueryImpl::anchored_visits(void)
+  {
+    return proc_anchored_visits;
   }
 
-  std::vector<Processor> *ProcessorQueryImpl::cached_list() const
+  const ProcessorQueryImpl::CachedList *
+  ProcessorQueryImpl::attach(const CachedList *list) const
   {
+    attached.store_release(list);
+    return list;
+  }
 
-    if((invalid_count == cache_invalid_count) && valid_cache) {
-      log_query.debug("processor cached_list: [valid_cache] \n");
-      return cur_cached_list;
+  void ProcessorQueryImpl::reset_cached_list()
+  {
+    // the caller holds the only reference to this query (see
+    //  writeable_reference), so nobody is reading this concurrently and its
+    //  old best-affinity lists can be reclaimed
+    attached.store(nullptr);
+    first_own.reset();
+    own_lists.clear();
+  }
+
+  // The rest of cached_list() (machine_impl.h), for a query the shared cache
+  // covers (shared_cache_covers(): the others - best-affinity queries and
+  // predicated queries other than the single memory-affinity predicate - walk
+  // the machine directly, and conflicting queries match nothing). A query
+  // restricted to one node is answered by that node's run of the shared list
+  // (see range()). Reads nothing but the current snapshot unless that is
+  // stale, in which case a new one is built (under the machine's reader lock)
+  // and published.
+  const ProcessorQueryImpl::CachedList *ProcessorQueryImpl::cached_list_lookup() const
+  {
+    // the generation is read before the snapshot: a snapshot stamped with it
+    //  describes the machine as of this generation or later
+    const unsigned generation = cache_invalid_count.load();
+    if(!cached_mem) {
+      const KindCache *kc = kind_cache.get(generation);
+      if(kc)
+        return attach(list_in(kc));
+    } else {
+      const AffinityCache *ac = affinity_cache.get(generation);
+      if(ac)
+        return attach(list_in(ac));
     }
+    return cached_list_miss(generation);
+  }
 
-    log_query.debug("processor cached_list: is_restricted_kind= %d, is_restricted_node = "
-                    "%d, is_cached_mem = %d \n",
-                    is_restricted_kind, is_restricted_node, is_cached_mem);
-    // shared cache, not mutated query
-    if(is_restricted_kind && (!is_restricted_node) &&
-       (!predicates.size() || is_cached_mem)) {
-      // if the caches are invalid and not in the middle of a query, reset
-      if(!global_valid_cache) {
-        _proc_cache.clear();
-        _proc_cache_affinity.clear();
-        global_valid_cache = true;
-      }
-      bool found = false;
-      if(!is_cached_mem) {
-        std::map<Processor::Kind, std::vector<Processor>>::const_iterator it;
-        it = _proc_cache.find(restricted_kind);
-        if(it != _proc_cache.end()) {
-          found = true;
-        }
-      }
-      // proc-mem affinity
-      else {
-        std::map<Processor::Kind,
-                 std::map<Memory, std::vector<Processor>>>::const_iterator it2;
-        it2 = _proc_cache_affinity.find(restricted_kind);
-        if(it2 != _proc_cache_affinity.end()) {
-          std::map<Memory, std::vector<Processor>>::const_iterator it3 =
-              it2->second.find(cached_mem);
-          if(it3 != it2->second.end()) {
-            found = true;
-          }
-        }
-      }
-      // if not found - dynamically create the cache
-      if(!found) {
-        if(is_cached_mem) {
-          std::vector<Machine::ProcessorMemoryAffinity> proc_mem_affinities;
-          machine->get_proc_mem_affinity(proc_mem_affinities);
-          for(unsigned idx = 0; idx < proc_mem_affinities.size(); ++idx) {
-            Machine::ProcessorMemoryAffinity &affinity = proc_mem_affinities[idx];
-            Processor::Kind p_kind = ProcessorImpl::get_processor_kind(
-                machine->get_runtime_impl(), affinity.p);
-            _proc_cache_affinity[p_kind][affinity.m].push_back(affinity.p);
-            if(p_kind == restricted_kind)
-              found = true;
-          }
-        } else {
-          std::map<NodeID, MachineNodeInfo *>::const_iterator it;
-          it = machine->nodeinfos.begin();
-          // iterate over all the nodes
-          while(it != machine->nodeinfos.end()) {
-            std::map<Processor::Kind,
+  const ProcessorQueryImpl::CachedList *
+  ProcessorQueryImpl::list_in(const AffinityCache *ac) const
+  {
+    const std::map<Memory, CachedList> &by_mem =
+        restricted_kind ? ac->by_kind_and_mem[*restricted_kind] : ac->by_mem;
+    std::map<Memory, CachedList>::const_iterator it = by_mem.find(*cached_mem);
+    return (it != by_mem.end()) ? &it->second : &ac->none;
+  }
+
+  const ProcessorQueryImpl::CachedList *
+  ProcessorQueryImpl::cached_list_miss(unsigned generation) const
+  {
+    if(!cached_mem) {
+      const KindCache *kc =
+          kind_cache.get_or_build(generation, cache_invalid_count,
+                                  [this](unsigned g) { return build_kind_cache(g); });
+      if(!kc)
+        return nullptr; // the machine changed underneath us; walk it instead
+      return attach(list_in(kc));
+    }
+    const AffinityCache *ac =
+        affinity_cache.get_or_build(generation, cache_invalid_count, [this](unsigned g) {
+          return build_affinity_cache(g);
+        });
+    if(!ac)
+      return nullptr;
+    return attach(list_in(ac));
+  }
+
+  ProcessorQueryImpl::KindCache *
+  ProcessorQueryImpl::build_kind_cache(unsigned generation) const
+  {
+    KindCache *kc = new KindCache;
+    kc->generation = generation;
+    for(unsigned k = 0; k < NUM_PROCESSOR_KINDS; k++)
+      kc->by_kind[k].generation = generation;
+    kc->all.generation = generation;
+    {
+      StripedRWLock::AutoReaderLock al(machine->mutex);
+      for(std::map<NodeID, MachineNodeInfo *>::const_iterator it =
+              machine->nodeinfos.begin();
+          it != machine->nodeinfos.end(); ++it) {
+        for(std::map<Processor::Kind,
                      std::map<Processor, MachineProcInfo *>>::const_iterator it2 =
-                it->second->proc_by_kind.find(restricted_kind);
-            const std::map<Processor, MachineProcInfo *> *plist;
-            // if the list is not empty
-            if(it2 != it->second->proc_by_kind.end())
-              plist = &(it2->second);
-            else
-              plist = 0;
-            if(plist) {
-              found = true;
-              for(std::map<Processor, MachineProcInfo *>::const_iterator it3 =
-                      plist->begin();
-                  it3 != plist->end(); ++it3)
-                (_proc_cache)[restricted_kind].push_back(it3->first);
-            }
-            it++;
-          }
+                it->second->proc_by_kind.begin();
+            it2 != it->second->proc_by_kind.end(); ++it2) {
+          if(unsigned(it2->first) >= NUM_PROCESSOR_KINDS)
+            continue;
+          std::vector<Processor> &items = kc->by_kind[it2->first].items;
+          for(std::map<Processor, MachineProcInfo *>::const_iterator it3 =
+                  it2->second.begin();
+              it3 != it2->second.end(); ++it3)
+            items.push_back(it3->first);
         }
-      }
-      if(found) {
-        if(!is_cached_mem)
-          return &((_proc_cache)[restricted_kind]);
-        else
-          return &(((_proc_cache_affinity)[restricted_kind])[cached_mem]);
+        // every processor of the node, as a walk with no kind restriction
+        //  visits them
+        for(std::map<Processor, MachineProcInfo *>::const_iterator it2 =
+                it->second->procs.begin();
+            it2 != it->second->procs.end(); ++it2)
+          kc->all.items.push_back(it2->first);
       }
     }
-    return NULL;
+    // nodes and the processors within a node are visited in id order, and
+    //  ids sort by node first, so the lists are sorted - next() relies on it
+    for(unsigned k = 0; k < NUM_PROCESSOR_KINDS; k++)
+      std::sort(kc->by_kind[k].items.begin(), kc->by_kind[k].items.end());
+    std::sort(kc->all.items.begin(), kc->all.items.end());
+    return kc;
+  }
+
+  ProcessorQueryImpl::AffinityCache *
+  ProcessorQueryImpl::build_affinity_cache(unsigned generation) const
+  {
+    AffinityCache *ac = new AffinityCache;
+    ac->generation = generation;
+    ac->none.generation = generation;
+    {
+      // every affinity of every processor, as ProcessorHasAffinityPredicate
+      //  sees them (not just the same-node ones)
+      StripedRWLock::AutoReaderLock al(machine->mutex);
+      for(std::map<NodeID, MachineNodeInfo *>::const_iterator it =
+              machine->nodeinfos.begin();
+          it != machine->nodeinfos.end(); ++it) {
+        for(std::map<Processor::Kind,
+                     std::map<Processor, MachineProcInfo *>>::const_iterator it2 =
+                it->second->proc_by_kind.begin();
+            it2 != it->second->proc_by_kind.end(); ++it2) {
+          if(unsigned(it2->first) >= NUM_PROCESSOR_KINDS)
+            continue;
+          std::map<Memory, CachedList> &by_mem = ac->by_kind_and_mem[it2->first];
+          for(std::map<Processor, MachineProcInfo *>::const_iterator it3 =
+                  it2->second.begin();
+              it3 != it2->second.end(); ++it3) {
+            const std::map<Memory, Machine::ProcessorMemoryAffinity *> &pmas =
+                it3->second->pmas.all;
+            for(std::map<Memory, Machine::ProcessorMemoryAffinity *>::const_iterator it4 =
+                    pmas.begin();
+                it4 != pmas.end(); ++it4)
+              by_mem[it4->first].items.push_back(it3->first);
+          }
+        }
+        // and every processor of the node whatever its kind, as a walk with
+        //  no kind restriction visits them
+        for(std::map<Processor, MachineProcInfo *>::const_iterator it2 =
+                it->second->procs.begin();
+            it2 != it->second->procs.end(); ++it2) {
+          const std::map<Memory, Machine::ProcessorMemoryAffinity *> &pmas =
+              it2->second->pmas.all;
+          for(std::map<Memory, Machine::ProcessorMemoryAffinity *>::const_iterator it3 =
+                  pmas.begin();
+              it3 != pmas.end(); ++it3)
+            ac->by_mem[it3->first].items.push_back(it2->first);
+        }
+      }
+    }
+    for(unsigned k = 0; k < NUM_PROCESSOR_KINDS; k++)
+      for(std::map<Memory, CachedList>::iterator it = ac->by_kind_and_mem[k].begin();
+          it != ac->by_kind_and_mem[k].end(); ++it) {
+        it->second.generation = generation;
+        std::sort(it->second.items.begin(), it->second.items.end());
+      }
+    for(std::map<Memory, CachedList>::iterator it = ac->by_mem.begin();
+        it != ac->by_mem.end(); ++it) {
+      it->second.generation = generation;
+      std::sort(it->second.items.begin(), it->second.items.end());
+    }
+    return ac;
   }
 
   bool ProcessorQueryImpl::cached_query(Processor &pval, QueryType q) const
   {
-    bool is_valid = false;
     if(!Config::use_machine_query_cache)
-      return is_valid;
-
-#ifndef REALM_DISABLE_MACHINE_QUERY_CACHE
-    while(true) {
-      if(__sync_bool_compare_and_swap(&init, 0, 1)) {
-        std::vector<Processor> *clist = NULL;
-        if((clist = cached_list()) != NULL) {
-          is_valid = true;
-          switch(q) {
-          case QUERY_FIRST:
-            pval = clist->empty() ? Processor::NO_PROC : (*clist)[0];
-            break;
-          case QUERY_RANDOM:
-            pval = (*clist)[lrand48() % clist->size()];
-            break;
-          default:
-            // invalid query
-            abort();
-            break;
-          }
-        }
-        __sync_sub_and_fetch(&init, 1);
-        return is_valid;
-      }
+      return false;
+    const CachedList *clist = cached_list();
+    if(!clist)
+      return false;
+    const std::vector<Processor> &items = clist->items;
+    switch(q) {
+    case QUERY_FIRST:
+      if(!restricted_node_id) {
+        pval = items.empty() ? Processor::NO_PROC : items.front();
+        hint_position(items, 0);
+      } else
+        pval = first_in_run(items, *restricted_node_id, Processor::NO_PROC);
+      break;
+    case QUERY_RANDOM:
+      if(!restricted_node_id)
+        pval = items.empty() ? Processor::NO_PROC : items[lrand48() % items.size()];
+      else
+        pval = random_in_run(items, *restricted_node_id, Processor::NO_PROC);
+      break;
+    default:
+      log_query.fatal() << "unexpected cached query type " << int(q);
+      abort();
     }
-#else
-    return is_valid;
-#endif
+    return true;
   }
 
   bool ProcessorQueryImpl::cached_query(Processor p, Processor &pval)
   {
-    bool is_valid = false;
     if(!Config::use_machine_query_cache)
-      return is_valid;
-
-#ifndef REALM_DISABLE_MACHINE_QUERY_CACHE
-    while(true) {
-      if(__sync_bool_compare_and_swap(&init, 0, 1)) {
-        if(invalid_count != cache_invalid_count) {
-          log_query.debug("processor cached_query: invalid cache  %u\n",
-                          cache_invalid_count);
-          return is_valid;
-        }
-        is_valid = true;
-        std::vector<Processor> *clist = NULL;
-        if((clist = cached_list()) != NULL) {
-          if(!valid_cache)
-            shared_cached_list = true;
-          cur_cached_list = clist;
-          pval = next(p);
-        } else
-          pval = mutated_cached_query(p);
-        __sync_sub_and_fetch(&init, 1);
-        return is_valid;
-      }
-    }
-#else
-    return is_valid;
-#endif
+      return false;
+    // if the machine changed since this query last touched the cache, this
+    //  attaches to the rebuilt list and we continue walking from 'p' in it
+    const CachedList *clist = cached_list();
+    if(!clist)
+      return false;
+    const std::vector<Processor> &items = clist->items;
+    if(!restricted_node_id)
+      pval = successor(items, p, Processor::NO_PROC);
+    else
+      pval = next_in_run(items, p, *restricted_node_id, Processor::NO_PROC);
+    return true;
   }
 
   bool ProcessorQueryImpl::cached_query(size_t &count) const
   {
-    bool is_valid = false;
     if(!Config::use_machine_query_cache)
-      return is_valid;
-
-#ifndef REALM_DISABLE_MACHINE_QUERY_CACHE
-    while(true) {
-      if(__sync_bool_compare_and_swap(&init, 0, 1)) {
-        std::vector<Processor> *clist = NULL;
-        if((clist = cached_list()) != NULL) {
-          count = clist->size();
-          is_valid = true;
-        }
-        __sync_sub_and_fetch(&init, 1);
-        return is_valid;
-      }
-    }
-#else
-    return is_valid;
-#endif
+      return false;
+    const CachedList *clist = cached_list();
+    if(!clist)
+      return false;
+    count = restricted_node_id ? run_size(clist->items, *restricted_node_id)
+                               : clist->items.size();
+    return true;
   }
 
-  Processor ProcessorQueryImpl::mutated_cached_query(Processor after)
+  const ProcessorQueryImpl::CachedList *ProcessorQueryImpl::own_list() const
   {
-    // if we have a valid_mutated_cache list
-    Processor pval = Processor::NO_PROC;
-    bool first_time = true;
-    if(valid_cache) {
-      pval = next(after);
-      log_query.debug("mutated_cached_query: processor output id: [valid cache] = %llx\n",
-                      pval.id);
-      return pval;
+    const CachedList *list = attached_list();
+    if(list)
+      return list;
+    // copies of this query may be building concurrently: one builds, the
+    //  rest find its list
+    AutoLock<UnfairMutex> al(build_mutex);
+    list = attached_list();
+    if(list)
+      return list;
+    CachedList *built;
+    std::unique_ptr<CachedList> heap;
+    if(!first_own) {
+      // the usual case, one build in the query's lifetime, allocates nothing
+      //  but the items
+      built = &first_own.emplace();
+    } else {
+      heap.reset(new CachedList);
+      built = heap.get();
     }
-    valid_cache = true;
+    // read the generation before walking the machine, so a change during the
+    //  walk makes the result stale and the next call rebuilds it
+    built->generation = cache_invalid_count.load();
+    build_own_list(built->items);
+    if(heap)
+      own_lists.push_back(std::move(heap));
+    return attach(built);
+  }
 
-    // if this is not pointing to a persistent list
-    if(cur_cached_list && !shared_cached_list) {
-      delete cur_cached_list;
-      cur_cached_list = NULL;
+  // the successor of 'after' in the query's own list; for a query restricted
+  //  to one node, an 'after' on another node has no successor, as in the walk
+  //  and in cached_query(). Out of line, so that next_match()'s walk, which
+  //  does not take this branch, keeps its size
+  Processor ProcessorQueryImpl::own_list_next(Processor after) const
+  {
+    const std::vector<Processor> &items = own_list()->items;
+    if(restricted_node_id)
+      return next_in_run(items, after, *restricted_node_id, Processor::NO_PROC);
+    return successor(items, after, Processor::NO_PROC);
+  }
+
+  void ProcessorQueryImpl::build_own_list(std::vector<Processor> &result) const
+  {
+    if(conflict)
+      return; // no matches, and no best among them
+    if(best_affinity_cost.has_value())
+      build_best_affinity_list(result);
+    else
+      build_match_list(result);
+  }
+
+  void ProcessorQueryImpl::build_match_list(std::vector<Processor> &result) const
+  {
+    StripedRWLock::AutoReaderLock al(machine->mutex);
+    if(anchored()) {
+      // the candidates are the entries of an anchor memory's affinity map,
+      //  in id order
+      proc_anchored++;
+      for_each_anchored(Processor::NO_PROC, [&result](Processor p) {
+        result.push_back(p);
+        return true;
+      });
+      return;
     }
-
-    shared_cached_list = false;
-    // general mutated query
-    cur_cached_list = new std::vector<Processor>();
-    // enter the first element i.e. after
-    cur_cached_list->push_back(after);
-    cur_index = 1;
+    // otherwise the walk of count_matches(), collecting
+    proc_walks++;
     std::map<NodeID, MachineNodeInfo *>::const_iterator it;
-    // start where we left off
-    it = machine->nodeinfos.find(ID(after).proc_owner_node());
+    if(restricted_node_id)
+      it = machine->nodeinfos.lower_bound(NodeID(*restricted_node_id));
+    else
+      it = machine->nodeinfos.begin();
     while(it != machine->nodeinfos.end()) {
-      if(is_restricted_node && (it->first != restricted_node_id))
+      if(restricted_node_id && (it->first != NodeID(*restricted_node_id)))
         break;
-
       const std::map<Processor, MachineProcInfo *> *plist;
-      if(is_restricted_kind) {
+      if(restricted_kind) {
         std::map<Processor::Kind, std::map<Processor, MachineProcInfo *>>::const_iterator
-            it2 = it->second->proc_by_kind.find(restricted_kind);
-        if(it2 != it->second->proc_by_kind.end())
-          plist = &(it2->second);
-        else
-          plist = 0;
+            it2 = it->second->proc_by_kind.find(*restricted_kind);
+        plist = (it2 != it->second->proc_by_kind.end()) ? &(it2->second) : 0;
       } else
         plist = &(it->second->procs);
-
-      if(plist) {
-        std::map<Processor, MachineProcInfo *>::const_iterator it2;
-        // same node?  if so, skip past ones we've done
-        if(it->first == NodeID(ID(after).proc_owner_node()))
-          it2 = plist->upper_bound(after);
-        else
-          it2 = plist->begin();
-        while(it2 != plist->end()) {
+      if(plist)
+        for(std::map<Processor, MachineProcInfo *>::const_iterator it2 = plist->begin();
+            it2 != plist->end(); ++it2) {
           bool ok = true;
           for(std::vector<ProcQueryPredicate *>::const_iterator it3 = predicates.begin();
               ok && (it3 != predicates.end()); it3++)
             ok = (*it3)->matches_predicate(machine, it2->first, it2->second);
-          if(ok) {
-            if(first_time) {
-              pval = it2->first;
-              first_time = false;
-            }
-            cur_cached_list->push_back(it2->first);
-          }
-          // try next processor (if it exists)
-          ++it2;
+          if(ok)
+            result.push_back(it2->first);
         }
-      }
-      // try the next node (if it exists)
       ++it;
     }
-    log_query.debug("mutated_cached_query processor output id =  %llx\n", pval.id);
-    return pval;
   }
 
-  Processor ProcessorQueryImpl::build_best_affinity_cache() const
+  void ProcessorQueryImpl::build_best_affinity_list(std::vector<Processor> &result) const
   {
-    // Check if the machine model has been invalidated since this query was created
-    if(invalid_count != cache_invalid_count) {
-      // Cache is invalid, update the invalid_count and clear any stale cache
-      invalid_count = cache_invalid_count;
-      valid_cache = false;
-      if(cur_cached_list && !shared_cached_list) {
-        delete cur_cached_list;
-        cur_cached_list = nullptr;
-      }
-    }
+    // the whole walk reads the machine model
+    StripedRWLock::AutoReaderLock al(machine->mutex);
 
-    // If we already have a valid cache, just return the first element
-    if(valid_cache && cur_cached_list) {
-      return cur_cached_list->empty() ? Processor::NO_PROC : cur_cached_list->front();
-    }
-
-    // Clean up any existing cache before allocating a new one
-    if(cur_cached_list && !shared_cached_list) {
-      delete cur_cached_list;
-      cur_cached_list = nullptr;
-    }
-
-    // Allocate the instance-specific cache
-    shared_cached_list = false;
-    cur_cached_list = new std::vector<Processor>();
-    valid_cache = true;
+    // Scores use same-node affinities only, so only the processors in the
+    //  target memory's local affinity map can score. Those are the candidates:
+    //  the result is the same as walking every processor of the kind in the
+    //  machine, but the cost is proportional to the processors that reach the
+    //  memory rather than to the whole machine
+    const Memory target = best_affinity_cost->memory;
+    if(!target.exists())
+      return; // no target memory, no result (the walk this replaces scored
+              //  every processor by an arbitrary affinity in that case)
+    const NodeID node = ID(target).memory_owner_node();
+    if(restricted_node_id && (node != NodeID(*restricted_node_id)))
+      return; // the restriction is to another node: nothing can score
+    std::map<NodeID, MachineNodeInfo *>::const_iterator nit =
+        machine->nodeinfos.find(node);
+    if(nit == machine->nodeinfos.end())
+      return;
+    const MachineNodeInfo *ni = nit->second;
+    std::map<Memory, MachineMemInfo *>::const_iterator mit = ni->mems.find(target);
+    if(mit == ni->mems.end())
+      return;
+    // the processors of that node the query may return, by id
+    const std::map<Processor, MachineProcInfo *> *plist;
+    if(restricted_kind) {
+      std::map<Processor::Kind, std::map<Processor, MachineProcInfo *>>::const_iterator
+          kit = ni->proc_by_kind.find(*restricted_kind);
+      if(kit == ni->proc_by_kind.end())
+        return;
+      plist = &(kit->second);
+    } else
+      plist = &(ni->procs);
 
     std::optional<int> best_score;
     std::vector<Processor> candidates_with_best_score;
-
-    // Iterate through all candidates matching other predicates
-    std::map<NodeID, MachineNodeInfo *>::const_iterator it;
-    if(is_restricted_node) {
-      it = machine->nodeinfos.lower_bound(restricted_node_id);
-    } else {
-      it = machine->nodeinfos.begin();
+    const std::map<Processor, Machine::ProcessorMemoryAffinity *> &pmas =
+        mit->second->pmas.local;
+    for(std::map<Processor, Machine::ProcessorMemoryAffinity *>::const_iterator it =
+            pmas.begin();
+        it != pmas.end(); ++it) {
+      std::map<Processor, MachineProcInfo *>::const_iterator pit = plist->find(it->first);
+      if(pit == plist->end())
+        continue; // not of the kind
+      bool ok = true;
+      for(std::vector<ProcQueryPredicate *>::const_iterator it3 = predicates.begin();
+          ok && (it3 != predicates.end()); it3++)
+        ok = (*it3)->matches_predicate(machine, pit->first, pit->second);
+      if(!ok)
+        continue;
+      const Machine::ProcessorMemoryAffinity &affinity = *(it->second);
+      int score = (affinity.bandwidth * best_affinity_cost->bandwidth_weight) +
+                  (affinity.latency * best_affinity_cost->latency_weight);
+      if(!best_score || score > *best_score) {
+        best_score = score;
+        candidates_with_best_score.clear();
+        candidates_with_best_score.push_back(it->first);
+      } else if(score == *best_score) {
+        candidates_with_best_score.push_back(it->first);
+      }
     }
 
-    while(it != machine->nodeinfos.end()) {
-      if(is_restricted_node && (it->first != restricted_node_id)) {
-        break;
-      }
+    // only the best candidates are the result; the affinity map is keyed by
+    //  processor, so they are in id order (next() relies on it)
+    result = std::move(candidates_with_best_score);
+  }
 
-      const std::map<Processor, MachineProcInfo *> *plist = 0;
-      if(is_restricted_kind) {
-        std::map<Processor::Kind, std::map<Processor, MachineProcInfo *>>::const_iterator
-            it2 = it->second->proc_by_kind.find(restricted_kind);
-        if(it2 != it->second->proc_by_kind.end()) {
-          plist = &(it2->second);
-        } else {
-          plist = 0;
+  // the caller holds the machine's reader lock (and keeps holding it while it
+  //  uses the returned map)
+  const std::map<Processor, Machine::ProcessorMemoryAffinity *> *
+  ProcessorQueryImpl::anchor_affinities(Memory m) const
+  {
+    if(!m.exists())
+      return NULL;
+    std::map<NodeID, MachineNodeInfo *>::const_iterator nit =
+        machine->nodeinfos.find(ID(m).memory_owner_node());
+    if(nit == machine->nodeinfos.end())
+      return NULL;
+    std::map<Memory, MachineMemInfo *>::const_iterator mit = nit->second->mems.find(m);
+    if(mit == nit->second->mems.end())
+      return NULL;
+    return &(mit->second->pmas.all);
+  }
+
+  // the caller holds the machine's reader lock
+  const std::map<Processor, MachineProcInfo *> *
+  ProcessorQueryImpl::candidate_list(NodeID node) const
+  {
+    if(restricted_node_id && (node != NodeID(*restricted_node_id)))
+      return NULL;
+    std::map<NodeID, MachineNodeInfo *>::const_iterator nit =
+        machine->nodeinfos.find(node);
+    if(nit == machine->nodeinfos.end())
+      return NULL;
+    if(!restricted_kind)
+      return &(nit->second->procs);
+    std::map<Processor::Kind, std::map<Processor, MachineProcInfo *>>::const_iterator
+        kit = nit->second->proc_by_kind.find(*restricted_kind);
+    return (kit != nit->second->proc_by_kind.end()) ? &(kit->second) : NULL;
+  }
+
+  // the caller holds the machine's reader lock
+  template <typename Fn>
+  void ProcessorQueryImpl::for_each_anchored(Processor after, Fn &&fn) const
+  {
+    // a match has an affinity to every anchor memory, so any of their maps
+    //  holds every match: the smallest is scanned (the first predicate's
+    //  anchor is recorded, the others are read from the predicates). A memory
+    //  that is not in the model has no map, and nothing matches; nor does
+    //  anything match a conflicting query
+    if(conflict)
+      return;
+    const AffinityAnchor<Memory> *anchor = &*anchor_mem;
+    const std::map<Processor, Machine::ProcessorMemoryAffinity *> *pmas =
+        anchor_affinities(anchor->target);
+    if(!pmas)
+      return;
+    if(predicates.size() > 1)
+      for(std::vector<ProcQueryPredicate *>::const_iterator pit = predicates.begin();
+          pit != predicates.end(); ++pit) {
+        const AffinityAnchor<Memory> *other_anchor = (*pit)->memory_anchor();
+        if(!other_anchor)
+          continue;
+        const std::map<Processor, Machine::ProcessorMemoryAffinity *> *other =
+            anchor_affinities(other_anchor->target);
+        if(!other)
+          return;
+        if(other->size() < pmas->size()) {
+          pmas = other;
+          anchor = other_anchor;
         }
-      } else {
-        plist = &(it->second->procs);
       }
-
-      if(plist) {
-        std::map<Processor, MachineProcInfo *>::const_iterator it2 = plist->begin();
-        std::vector<Machine::ProcessorMemoryAffinity> best_affinities;
-        while(it2 != plist->end()) {
+    std::map<Processor, Machine::ProcessorMemoryAffinity *>::const_iterator it =
+        after.exists() ? pmas->upper_bound(after) : pmas->begin();
+    // ids sort by owner node first, so a query restricted to one node finds
+    //  its candidates in that node's run of the map
+    if(restricted_node_id) {
+      const Processor node_first =
+          ID::make_processor(*restricted_node_id, 0).convert<Processor>();
+      if((it != pmas->end()) && (it->first < node_first))
+        it = pmas->lower_bound(node_first);
+    }
+    // the anchor's bounds are checked against the map's own entry, and a
+    //  candidate is looked up in its node's list only when the kind or the
+    //  other predicates need it: every processor in an affinity map is in
+    //  the model (MachineImpl::add_proc_mem_affinity), and its node is in its
+    //  id. The candidates come in id order, so one node's are contiguous and
+    //  its list is looked up once
+    const bool need_info = restricted_kind.has_value() || (predicates.size() > 1);
+    bool have_node = false;
+    NodeID node = 0;
+    const std::map<Processor, MachineProcInfo *> *plist = NULL;
+    unsigned long visited = 0;
+    for(; it != pmas->end(); ++it) {
+      const Processor p = it->first;
+      const NodeID n = ID(p).proc_owner_node();
+      visited++;
+      if(restricted_node_id && (n != NodeID(*restricted_node_id)))
+        break; // past the node's run
+      const Machine::ProcessorMemoryAffinity *pma = it->second;
+      if(((anchor->min_bandwidth != 0) && (pma->bandwidth < anchor->min_bandwidth)) ||
+         ((anchor->max_latency != 0) && (pma->latency > anchor->max_latency)))
+        continue;
+      if(need_info) {
+        if(!have_node || (n != node)) {
+          have_node = true;
+          node = n;
+          plist = candidate_list(n);
+        }
+        if(!plist)
+          continue; // none of the kind on this node
+        std::map<Processor, MachineProcInfo *>::const_iterator pit = plist->find(p);
+        if(pit == plist->end())
+          continue; // not of the kind
+        if(predicates.size() > 1) {
           bool ok = true;
-          // Check all non-best-affinity predicates
-          for(std::vector<ProcQueryPredicate *>::const_iterator it3 = predicates.begin();
-              ok && (it3 != predicates.end()); it3++) {
-            ok = (*it3)->matches_predicate(machine, it2->first, it2->second);
-          }
-
-          if(ok) {
-            // Calculate affinity score for this candidate
-            if(best_affinities.empty()) {
-              machine->get_proc_mem_affinity(best_affinities, Processor::NO_PROC,
-                                             best_affinity_cost->memory);
-            }
-            for(const Machine::ProcessorMemoryAffinity &affinity : best_affinities) {
-              if(affinity.p == it2->first) {
-                int score = (affinity.bandwidth * best_affinity_cost->bandwidth_weight) +
-                            (affinity.latency * best_affinity_cost->latency_weight);
-                if(!best_score || score > *best_score) {
-                  best_score = score;
-                  candidates_with_best_score.clear();
-                  candidates_with_best_score.push_back(it2->first);
-                } else if(score == *best_score) {
-                  candidates_with_best_score.push_back(it2->first);
-                }
-                break;
-              }
-            }
-          }
-          ++it2;
+          for(std::vector<ProcQueryPredicate *>::const_iterator it2 = predicates.begin();
+              ok && (it2 != predicates.end()); ++it2)
+            ok = (*it2)->matches_predicate(machine, p, pit->second);
+          if(!ok)
+            continue;
         }
       }
-      ++it;
+      if(!fn(p))
+        break;
     }
+    proc_anchored_visits += visited;
+  }
 
-    // Store only the best candidates in the cache
-    *cur_cached_list = std::move(candidates_with_best_score);
+  Processor ProcessorQueryImpl::anchored_first(void) const
+  {
+    proc_anchored++;
+    StripedRWLock::AutoReaderLock al(machine->mutex);
+    Processor found = Processor::NO_PROC;
+    for_each_anchored(Processor::NO_PROC, [&found](Processor p) {
+      found = p;
+      return false;
+    });
+    return found;
+  }
 
-    return cur_cached_list->empty() ? Processor::NO_PROC : cur_cached_list->front();
+  Processor ProcessorQueryImpl::anchored_next(Processor after) const
+  {
+    proc_anchored++;
+    // nothing on this node follows a processor of another node, as in the
+    //  walk and in next_in_run()
+    if(restricted_node_id && (ID(after).proc_owner_node() != *restricted_node_id))
+      return Processor::NO_PROC;
+    StripedRWLock::AutoReaderLock al(machine->mutex);
+    Processor found = Processor::NO_PROC;
+    for_each_anchored(after, [&found](Processor p) {
+      found = p;
+      return false;
+    });
+    return found;
+  }
+
+  size_t ProcessorQueryImpl::anchored_count_matches(void) const
+  {
+    proc_anchored++;
+    StripedRWLock::AutoReaderLock al(machine->mutex);
+    size_t count = 0;
+    for_each_anchored(Processor::NO_PROC, [&count](Processor) {
+      count++;
+      return true;
+    });
+    return count;
+  }
+
+  Processor ProcessorQueryImpl::anchored_random(void) const
+  {
+    proc_anchored++;
+    StripedRWLock::AutoReaderLock al(machine->mutex);
+    Processor chosen = Processor::NO_PROC;
+    int count = 0;
+    for_each_anchored(Processor::NO_PROC, [&](Processor p) {
+      count++;
+      if((count == 1) || ((lrand48() % count) == 0))
+        chosen = p;
+      return true;
+    });
+    return chosen;
   }
 
   Processor ProcessorQueryImpl::first_match(void) const
   {
 #ifdef USE_OLD_AFFINITIES
-    if(is_restricted_node && (restricted_node_id < 0))
+    if(conflict)
       return Processor::NO_PROC;
     Processor lowest = Processor::NO_PROC;
     {
@@ -2108,12 +2497,11 @@ namespace Realm {
               machine->proc_mem_affinities.begin();
           it != machine->proc_mem_affinities.end(); it++) {
         Processor p = (*it).p;
-        if(is_restricted_node &&
-           (ID(p).proc_owner_node() != (unsigned)restricted_node_id))
+        if(restricted_node_id && (ID(p).proc_owner_node() != *restricted_node_id))
           continue;
         Processor::Kind p_kind =
             ProcessorImpl::get_processor_kind(machine->get_runtime_impl(), p);
-        if(is_restricted_kind && (p_kind != restricted_kind))
+        if(restricted_kind && (p_kind != *restricted_kind))
           continue;
         bool ok = true;
         for(std::vector<ProcQueryPredicate *>::const_iterator it2 = predicates.begin();
@@ -2129,29 +2517,43 @@ namespace Realm {
     // If best affinity is specified, we need to collect all candidates
     // and filter by best affinity cost
     if(best_affinity_cost.has_value()) {
-      return build_best_affinity_cache();
+      const std::vector<Processor> &best = own_list()->items;
+      hint_position(best, 0);
+      return best.empty() ? Processor::NO_PROC : best.front();
     }
 
     // optimize if restricted kind without predicates and restricted_node attached to the
-    // query
+    // query (this also serves a list the query built for itself, see cache_next)
     Processor pval = Processor::NO_PROC;
     if(cached_query(pval, QUERY_FIRST))
       return pval;
 
+    // a query with an affinity predicate that the shared cache does not
+    //  serve: the candidates are the processors in an anchor memory's
+    //  affinity map, in id order like the walk's
+    if(anchored())
+      return anchored_first();
+
+    // a conflicting query matches nothing, so there is nothing to walk
+    if(conflict)
+      return Processor::NO_PROC;
+
     // general case where restricted_node_id or predicates are defined
+    proc_walks++;
+    StripedRWLock::AutoReaderLock al(machine->mutex);
     std::map<NodeID, MachineNodeInfo *>::const_iterator it;
-    if(is_restricted_node)
-      it = machine->nodeinfos.lower_bound(restricted_node_id);
+    if(restricted_node_id)
+      it = machine->nodeinfos.lower_bound(NodeID(*restricted_node_id));
     else
       it = machine->nodeinfos.begin();
     while(it != machine->nodeinfos.end()) {
-      if(is_restricted_node && (it->first != restricted_node_id))
+      if(restricted_node_id && (it->first != NodeID(*restricted_node_id)))
         break;
 
       const std::map<Processor, MachineProcInfo *> *plist = 0;
-      if(is_restricted_kind) {
+      if(restricted_kind) {
         std::map<Processor::Kind, std::map<Processor, MachineProcInfo *>>::const_iterator
-            it2 = it->second->proc_by_kind.find(restricted_kind);
+            it2 = it->second->proc_by_kind.find(*restricted_kind);
         if(it2 != it->second->proc_by_kind.end())
           plist = &(it2->second);
         else
@@ -2160,8 +2562,9 @@ namespace Realm {
         plist = &(it->second->procs);
 
       if(plist) {
-        // if restricted node id is set or is_restricted_kind && predicates.size() == 0
-        if((is_restricted_node || is_restricted_kind) && (!predicates.size()))
+        // if restricted node id is set or restricted_kind && predicates.size() == 0
+        if((restricted_node_id || restricted_kind) && predicates.empty() &&
+           !plist->empty())
           return plist->begin()->first;
 
         std::map<Processor, MachineProcInfo *>::const_iterator it2 = plist->begin();
@@ -2190,7 +2593,7 @@ namespace Realm {
     if(!after.exists())
       return Processor::NO_PROC;
 #ifdef USE_OLD_AFFINITIES
-    if(is_restricted_node && (restricted_node_id < 0))
+    if(conflict)
       return Processor::NO_PROC;
     Processor lowest = Processor::NO_PROC;
     {
@@ -2202,12 +2605,11 @@ namespace Realm {
         Processor p = (*it).p;
         if(p.id <= after.id)
           continue;
-        if(is_restricted_node &&
-           (ID(p).proc_owner_node() != (unsigned)restricted_node_id))
+        if(restricted_node_id && (ID(p).proc_owner_node() != *restricted_node_id))
           continue;
         Processor::Kind p_kind =
             ProcessorImpl::get_processor_kind(machine->get_runtime_impl(), p);
-        if(is_restricted_kind && (p_kind != restricted_kind))
+        if(restricted_kind && (p_kind != *restricted_kind))
           continue;
         bool ok = true;
         for(std::vector<ProcQueryPredicate *>::const_iterator it2 = predicates.begin();
@@ -2219,34 +2621,29 @@ namespace Realm {
     }
     return lowest;
 #else
-    // If best affinity is specified, the results should already be in the Level 2 cache
-    // from first_match(). Just iterate through the cached list.
-    if(best_affinity_cost.has_value()) {
-      // If cache not built yet, build it now
-      if(!valid_cache || !cur_cached_list) {
-        build_best_affinity_cache();
-      }
+    // best affinity: the successor of 'after' in the query's own list
+    if(best_affinity_cost.has_value())
+      return own_list_next(after);
 
-      // Find the next processor in the cache after the given one
-      for(size_t i = 0; i < cur_cached_list->size(); ++i) {
-        if(cur_cached_list->at(i).id > after.id) {
-          return cur_cached_list->at(i);
-        }
-      }
-      return Processor::NO_PROC;
-    }
+    if(anchored())
+      return anchored_next(after);
 
+    if(conflict)
+      return Processor::NO_PROC; // see first_match
+
+    proc_walks++;
+    StripedRWLock::AutoReaderLock al(machine->mutex);
     std::map<NodeID, MachineNodeInfo *>::const_iterator it;
     // start where we left off
     it = machine->nodeinfos.find(ID(after).proc_owner_node());
     while(it != machine->nodeinfos.end()) {
-      if(is_restricted_node && (it->first != restricted_node_id))
+      if(restricted_node_id && (it->first != NodeID(*restricted_node_id)))
         break;
 
       const std::map<Processor, MachineProcInfo *> *plist;
-      if(is_restricted_kind) {
+      if(restricted_kind) {
         std::map<Processor::Kind, std::map<Processor, MachineProcInfo *>>::const_iterator
-            it2 = it->second->proc_by_kind.find(restricted_kind);
+            it2 = it->second->proc_by_kind.find(*restricted_kind);
         if(it2 != it->second->proc_by_kind.end())
           plist = &(it2->second);
         else
@@ -2289,15 +2686,22 @@ namespace Realm {
     Processor pval = Processor::NO_PROC;
     if(cached_query(after, pval))
       return pval;
-    else
-      // caches may be invalidated in the middle of a query
+    // the shared cache covers this query but its snapshot is being rebuilt
+    //  (the machine changed during the build): step as the walk does, like
+    //  before, rather than build a list this query would then keep using
+    if(shared_cache_covers())
       return next_match(after);
+    // the shared cache does not serve this query: a next() is the start of
+    //  an iteration, so the query builds the list of its matches (a
+    //  best-affinity query has one already) and its steps are lookups in it
+    //  from here on
+    return own_list_next(after);
   }
 
   size_t ProcessorQueryImpl::count_matches(void) const
   {
 #ifdef USE_OLD_AFFINITIES
-    if(is_restricted_node && (restricted_node_id < 0))
+    if(conflict)
       return 0;
     std::set<Processor> pset;
     {
@@ -2307,12 +2711,11 @@ namespace Realm {
               machine->proc_mem_affinities.begin();
           it != machine->proc_mem_affinities.end(); it++) {
         Processor p = (*it).p;
-        if(is_restricted_node &&
-           (ID(p).proc_owner_node() != (unsigned)restricted_node_id))
+        if(restricted_node_id && (ID(p).proc_owner_node() != *restricted_node_id))
           continue;
         Processor::Kind p_kind =
             ProcessorImpl::get_processor_kind(machine->get_runtime_impl(), p);
-        if(is_restricted_kind && (p_kind != restricted_kind))
+        if(restricted_kind && (p_kind != *restricted_kind))
           continue;
         bool ok = true;
         for(std::vector<ProcQueryPredicate *>::const_iterator it2 = predicates.begin();
@@ -2326,42 +2729,49 @@ namespace Realm {
 #else
     // If best affinity is specified, use the Level 2 cache
     if(best_affinity_cost.has_value()) {
-      // If cache not built yet, build it now
-      if(!valid_cache || !cur_cached_list) {
-        build_best_affinity_cache();
-      }
-      return cur_cached_list->size();
+      return own_list()->items.size();
     }
 
     size_t count = 0;
     if(cached_query(count))
       return count;
+    if(anchored())
+      return anchored_count_matches(); // see first_match
+    if(conflict)
+      return 0; // see first_match
 
+    proc_walks++;
+    StripedRWLock::AutoReaderLock al(machine->mutex);
     std::map<NodeID, MachineNodeInfo *>::const_iterator it;
-    if(is_restricted_node)
-      it = machine->nodeinfos.lower_bound(restricted_node_id);
+    if(restricted_node_id)
+      it = machine->nodeinfos.lower_bound(NodeID(*restricted_node_id));
     else
       it = machine->nodeinfos.begin();
     while(it != machine->nodeinfos.end()) {
-      if(is_restricted_node && (it->first != restricted_node_id))
+      if(restricted_node_id && (it->first != NodeID(*restricted_node_id)))
         break;
 
       const std::map<Processor, MachineProcInfo *> *plist;
-      if(is_restricted_kind) {
+      if(restricted_kind) {
         std::map<Processor::Kind, std::map<Processor, MachineProcInfo *>>::const_iterator
-            it2 = it->second->proc_by_kind.find(restricted_kind);
-        if(it2 != it->second->proc_by_kind.end()) {
+            it2 = it->second->proc_by_kind.find(*restricted_kind);
+        if(it2 != it->second->proc_by_kind.end())
           plist = &(it2->second);
-          if(!predicates.size())
-            return it2->second.size();
-        } else
+        else
           plist = 0;
       } else
         plist = &(it->second->procs);
 
       if(plist) {
-        if((is_restricted_node) && (!predicates.size()))
-          return plist->size();
+        // no predicates: the whole list matches; a node-restricted query is
+        // done, an unrestricted one must keep summing over the other nodes
+        if(predicates.empty()) {
+          if(restricted_node_id)
+            return plist->size();
+          count += plist->size();
+          ++it;
+          continue;
+        }
 
         std::map<Processor, MachineProcInfo *>::const_iterator it2 = plist->begin();
         while(it2 != plist->end()) {
@@ -2388,7 +2798,7 @@ namespace Realm {
   {
     Processor chosen = Processor::NO_PROC;
 #ifdef USE_OLD_AFFINITIES
-    if(is_restricted_node && (restricted_node_id < 0))
+    if(conflict)
       return Processor::NO_PROC;
     int count = 0;
     {
@@ -2398,12 +2808,11 @@ namespace Realm {
               machine->proc_mem_affinities.begin();
           it != machine->proc_mem_affinities.end(); it++) {
         Processor p = (*it).p;
-        if(is_restricted_node &&
-           (ID(p).proc_owner_node() != (unsigned)restricted_node_id))
+        if(restricted_node_id && (ID(p).proc_owner_node() != *restricted_node_id))
           continue;
         Processor::Kind p_kind =
             ProcessorImpl::get_processor_kind(machine->get_runtime_impl(), p);
-        if(is_restricted_kind && (p_kind != restricted_kind))
+        if(restricted_kind && (p_kind != *restricted_kind))
           continue;
         bool ok = true;
         for(std::vector<ProcQueryPredicate *>::const_iterator it2 = predicates.begin();
@@ -2420,14 +2829,10 @@ namespace Realm {
     // If best affinity is specified, the results should be in the Level 2 cache
     // Pick randomly from those
     if(best_affinity_cost.has_value()) {
-      // If cache not built yet, build it now
-      if(!valid_cache || !cur_cached_list) {
-        build_best_affinity_cache();
-      }
-
-      if(!cur_cached_list->empty()) {
-        size_t idx = lrand48() % cur_cached_list->size();
-        return cur_cached_list->at(idx);
+      const std::vector<Processor> &best = own_list()->items;
+      if(!best.empty()) {
+        size_t idx = lrand48() % best.size();
+        return best[idx];
       }
       return Processor::NO_PROC;
     }
@@ -2437,20 +2842,26 @@ namespace Realm {
     Processor pval = Processor::NO_PROC;
     if(cached_query(pval, QUERY_RANDOM))
       return pval;
+    if(anchored())
+      return anchored_random(); // see first_match
+    if(conflict)
+      return Processor::NO_PROC; // see first_match
+    proc_walks++;
+    StripedRWLock::AutoReaderLock al(machine->mutex);
     int count = 0;
     std::map<NodeID, MachineNodeInfo *>::const_iterator it;
-    if(is_restricted_node)
-      it = machine->nodeinfos.lower_bound(restricted_node_id);
+    if(restricted_node_id)
+      it = machine->nodeinfos.lower_bound(NodeID(*restricted_node_id));
     else
       it = machine->nodeinfos.begin();
     while(it != machine->nodeinfos.end()) {
-      if(is_restricted_node && (it->first != restricted_node_id))
+      if(restricted_node_id && (it->first != NodeID(*restricted_node_id)))
         break;
 
       const std::map<Processor, MachineProcInfo *> *plist;
-      if(is_restricted_kind) {
+      if(restricted_kind) {
         std::map<Processor::Kind, std::map<Processor, MachineProcInfo *>>::const_iterator
-            it2 = it->second->proc_by_kind.find(restricted_kind);
+            it2 = it->second->proc_by_kind.find(*restricted_kind);
         if(it2 != it->second->proc_by_kind.end())
           plist = &(it2->second);
         else
@@ -2536,14 +2947,13 @@ namespace Realm {
   MemoryHasMemAffinityPredicate::MemoryHasMemAffinityPredicate(Memory _memory,
                                                                unsigned _min_bandwidth,
                                                                unsigned _max_latency)
-    : memory(_memory)
-    , min_bandwidth(_min_bandwidth)
-    , max_latency(_max_latency)
+    : anchor{_memory, _min_bandwidth, _max_latency}
   {}
 
   MemoryQueryPredicate *MemoryHasMemAffinityPredicate::clone(void) const
   {
-    return new MemoryHasMemAffinityPredicate(memory, min_bandwidth, max_latency);
+    return new MemoryHasMemAffinityPredicate(anchor.target, anchor.min_bandwidth,
+                                             anchor.max_latency);
   }
 
   bool MemoryHasMemAffinityPredicate::matches_predicate(const MachineImpl *machine,
@@ -2552,22 +2962,22 @@ namespace Realm {
   {
 #ifdef USE_OLD_AFFINITIES
     Machine::AffinityDetails details;
-    if(!machine->has_affinity(memory, thing, &details))
+    if(!machine->has_affinity(anchor.target, thing, &details))
       return false;
-    if((min_bandwidth != 0) && (details.bandwidth < min_bandwidth))
+    if((anchor.min_bandwidth != 0) && (details.bandwidth < anchor.min_bandwidth))
       return false;
-    if((max_latency != 0) && (details.latency > max_latency))
+    if((anchor.max_latency != 0) && (details.latency > anchor.max_latency))
       return false;
     return true;
 #else
     REALM_ASSERT(info != 0);
     std::map<Memory, Machine::MemoryMemoryAffinity *>::const_iterator it =
-        info->mmas_out.all.find(memory);
+        info->mmas_out.all.find(anchor.target);
     if(it == info->mmas_out.all.end())
       return false;
-    if((min_bandwidth != 0) && (it->second->bandwidth < min_bandwidth))
+    if((anchor.min_bandwidth != 0) && (it->second->bandwidth < anchor.min_bandwidth))
       return false;
-    if((max_latency != 0) && (it->second->latency > max_latency))
+    if((anchor.max_latency != 0) && (it->second->latency > anchor.max_latency))
       return false;
     return true;
 #endif
@@ -2582,11 +2992,9 @@ namespace Realm {
   //
   // class MemoryQueryImpl
   //
-  unsigned int MemoryQueryImpl::init = 0;
-  unsigned int MemoryQueryImpl::cache_invalid_count = 0;
-  bool MemoryQueryImpl::global_valid_cache = true;
-
-  std::map<Memory::Kind, std::vector<Memory>> MemoryQueryImpl::_mem_cache;
+  atomic<unsigned int> MemoryQueryImpl::cache_invalid_count(0);
+  QueryCacheSlot<MemoryQueryImpl::KindCache> MemoryQueryImpl::kind_cache;
+  QueryCacheSlot<MemoryQueryImpl::AffinityCache> MemoryQueryImpl::affinity_cache;
 
   MemoryQueryImpl::MemoryQueryImpl(const Machine &_machine)
     : MemoryQueryImpl(static_cast<const MachineImpl *>(_machine.impl))
@@ -2595,27 +3003,23 @@ namespace Realm {
   MemoryQueryImpl::MemoryQueryImpl(const MachineImpl *_machine_impl)
     : references(1)
     , machine(_machine_impl)
-    , is_restricted_node(false)
-    , is_restricted_kind(false)
+    , conflict(false)
     , restricted_min_capacity(0)
-    , shared_cached_list(false)
-    , valid_cache(false)
-    , cur_cached_list(NULL)
-    , invalid_count(cache_invalid_count)
+    , attached(nullptr)
   {}
 
+  // see ProcessorQueryImpl's copy constructor
   MemoryQueryImpl::MemoryQueryImpl(const MemoryQueryImpl &copy_from)
     : references(1)
     , machine(copy_from.machine)
-    , is_restricted_node(copy_from.is_restricted_node)
     , restricted_node_id(copy_from.restricted_node_id)
-    , is_restricted_kind(copy_from.is_restricted_kind)
     , restricted_kind(copy_from.restricted_kind)
+    , conflict(copy_from.conflict)
     , restricted_min_capacity(copy_from.restricted_min_capacity)
-    , shared_cached_list(copy_from.shared_cached_list)
-    , valid_cache(copy_from.valid_cache)
-    , cur_cached_list(copy_from.cur_cached_list)
-    , invalid_count(cache_invalid_count)
+    , attached(nullptr)
+    , cached_mem(copy_from.cached_mem)
+    , anchor_proc(copy_from.anchor_proc)
+    , anchor_mem(copy_from.anchor_mem)
     , best_proc_affinity_cost(copy_from.best_proc_affinity_cost)
     , best_mem_affinity_cost(copy_from.best_mem_affinity_cost)
   {
@@ -2624,11 +3028,6 @@ namespace Realm {
             copy_from.predicates.begin();
         it != copy_from.predicates.end(); it++)
       predicates.push_back((*it)->clone());
-
-    if(!shared_cached_list) {
-      cur_cached_list = NULL;
-      valid_cache = false;
-    }
   }
 
   MemoryQueryImpl::~MemoryQueryImpl(void)
@@ -2637,24 +3036,22 @@ namespace Realm {
     for(std::vector<MemoryQueryPredicate *>::iterator it = predicates.begin();
         it != predicates.end(); it++)
       delete *it;
-    if(!shared_cached_list && cur_cached_list)
-      delete cur_cached_list;
   }
 
   void MemoryQueryImpl::add_reference(void) { references.fetch_add(1); }
 
   void MemoryQueryImpl::remove_reference(void)
   {
-    int left = references.fetch_sub(1) - 1;
+    // see ProcessorQueryImpl::remove_reference
+    int left = references.fetch_sub_acqrel(1) - 1;
     if(left == 0)
       delete this;
   }
 
   MemoryQueryImpl *MemoryQueryImpl::writeable_reference(void)
   {
-    // safe to test without an atomic because we are a reference, and if the count is 1,
-    //  there can be no others
-    if(references.load() == 1) {
+    // we hold a reference, so a count of 1 means there are no others
+    if(references.load_acquire() == 1) {
       return this;
     } else {
       MemoryQueryImpl *copy = new MemoryQueryImpl(*this);
@@ -2663,423 +3060,708 @@ namespace Realm {
     }
   }
 
-  void MemoryQueryImpl::restrict_to_node(int new_node_id)
+  void MemoryQueryImpl::restrict_to_node(AddressSpace new_node_id)
   {
-    // attempts to restrict to two different nodes results in no possible match
-    if(is_restricted_node && (new_node_id != restricted_node_id)) {
-      restricted_node_id = -1;
-    } else {
-      is_restricted_node = true;
+    // attempts to restrict to two different nodes, or to a node no id can
+    //  name, result in no possible match
+    if((new_node_id > ID::MAX_NODE_ID) ||
+       (restricted_node_id && (new_node_id != *restricted_node_id)))
+      conflict = true;
+    else
       restricted_node_id = new_node_id;
-    }
-    if(valid_cache && cur_cached_list) {
-      delete cur_cached_list;
-      cur_cached_list = NULL;
-    }
-    valid_cache = false;
+    reset_cached_list();
   }
 
   void MemoryQueryImpl::restrict_to_kind(Memory::Kind new_kind)
   {
-    // attempts to restrict to two different kind results in no possible match
-    // (use node restriction to enforce this)
-    if(is_restricted_kind && (new_kind != restricted_kind)) {
-      is_restricted_node = true;
-      restricted_node_id = -1;
-    } else {
-      is_restricted_kind = true;
+    // attempts to restrict to two different kinds result in no possible match
+    if(restricted_kind && (new_kind != *restricted_kind))
+      conflict = true;
+    else
       restricted_kind = new_kind;
-    }
-    if(valid_cache && cur_cached_list) {
-      delete cur_cached_list;
-      cur_cached_list = NULL;
-    }
-    valid_cache = false;
+    reset_cached_list();
   }
 
   void MemoryQueryImpl::restrict_by_capacity(size_t new_min_bytes)
   {
     restricted_min_capacity = std::max(restricted_min_capacity, new_min_bytes);
-    if(valid_cache && cur_cached_list) {
-      delete cur_cached_list;
-      cur_cached_list = NULL;
-    }
-    valid_cache = false;
+    reset_cached_list();
   }
 
   void MemoryQueryImpl::add_predicate(MemoryQueryPredicate *pred)
   {
     // a writer is always unique, so no need for mutexes
     predicates.push_back(pred);
-    if(valid_cache && cur_cached_list) {
-      delete cur_cached_list;
-      cur_cached_list = NULL;
-    }
-    valid_cache = false;
+    if(predicates.size() > 1)
+      cached_mem.reset(); // the by-memory lists serve a lone predicate only
+    reset_cached_list();
   }
 
-  std::vector<Memory> *MemoryQueryImpl::cached_list() const
+  /*static*/ unsigned long MemoryQueryImpl::walk_count(void) { return mem_walks; }
+  /*static*/ unsigned long MemoryQueryImpl::anchored_count(void) { return mem_anchored; }
+  /*static*/ unsigned long MemoryQueryImpl::anchored_visits(void)
   {
-    if((invalid_count == cache_invalid_count) && valid_cache) {
-      return cur_cached_list;
+    return mem_anchored_visits;
+  }
+
+  const MemoryQueryImpl::CachedList *MemoryQueryImpl::attach(const CachedList *list) const
+  {
+    attached.store_release(list);
+    return list;
+  }
+
+  void MemoryQueryImpl::reset_cached_list()
+  {
+    // see ProcessorQueryImpl::reset_cached_list
+    attached.store(nullptr);
+    first_own.reset();
+    own_lists.clear();
+  }
+
+  // the caller holds the machine's reader lock (and keeps holding it while it
+  //  uses the returned map)
+  const std::map<Memory, Machine::ProcessorMemoryAffinity *> *
+  MemoryQueryImpl::anchor_affinities(Processor p, bool local_only) const
+  {
+    std::map<NodeID, MachineNodeInfo *>::const_iterator nit =
+        machine->nodeinfos.find(ID(p).proc_owner_node());
+    if(nit == machine->nodeinfos.end())
+      return NULL;
+    std::map<Processor, MachineProcInfo *>::const_iterator pit =
+        nit->second->procs.find(p);
+    if(pit == nit->second->procs.end())
+      return NULL;
+    return local_only ? &(pit->second->pmas.local) : &(pit->second->pmas.all);
+  }
+
+  // the caller holds the machine's reader lock (and keeps holding it while it
+  //  uses the returned map)
+  const std::map<Memory, Machine::MemoryMemoryAffinity *> *
+  MemoryQueryImpl::local_mem_affinities(Memory m) const
+  {
+    if(!m.exists())
+      return NULL;
+    std::map<NodeID, MachineNodeInfo *>::const_iterator nit =
+        machine->nodeinfos.find(ID(m).memory_owner_node());
+    if(nit == machine->nodeinfos.end())
+      return NULL;
+    std::map<Memory, MachineMemInfo *>::const_iterator mit = nit->second->mems.find(m);
+    if(mit == nit->second->mems.end())
+      return NULL;
+    return &(mit->second->mmas_out.local);
+  }
+
+  // the caller holds the machine's reader lock (and keeps holding it while it
+  //  uses the returned map)
+  const std::map<Memory, Machine::MemoryMemoryAffinity *> *
+  MemoryQueryImpl::anchor_sources(Memory m) const
+  {
+    if(!m.exists())
+      return NULL;
+    std::map<NodeID, MachineNodeInfo *>::const_iterator nit =
+        machine->nodeinfos.find(ID(m).memory_owner_node());
+    if(nit == machine->nodeinfos.end())
+      return NULL;
+    std::map<Memory, MachineMemInfo *>::const_iterator mit = nit->second->mems.find(m);
+    if(mit == nit->second->mems.end())
+      return NULL;
+    return &(mit->second->mmas_in.all);
+  }
+
+  // the caller holds the machine's reader lock
+  const std::map<Memory, MachineMemInfo *> *
+  MemoryQueryImpl::candidate_list(NodeID node) const
+  {
+    if(restricted_node_id && (node != NodeID(*restricted_node_id)))
+      return NULL;
+    std::map<NodeID, MachineNodeInfo *>::const_iterator nit =
+        machine->nodeinfos.find(node);
+    if(nit == machine->nodeinfos.end())
+      return NULL;
+    if(!restricted_kind)
+      return &(nit->second->mems);
+    std::map<Memory::Kind, std::map<Memory, MachineMemInfo *>>::const_iterator kit =
+        nit->second->mem_by_kind.find(*restricted_kind);
+    return (kit != nit->second->mem_by_kind.end()) ? &(kit->second) : NULL;
+  }
+
+  // the caller holds the machine's reader lock
+  template <typename Map, typename Fn>
+  void MemoryQueryImpl::scan_anchor(const Map &map, unsigned min_bandwidth,
+                                    unsigned max_latency, Memory after, Fn &&fn) const
+  {
+    typename Map::const_iterator it =
+        after.exists() ? map.upper_bound(after) : map.begin();
+    // ids sort by owner node first, so a query restricted to one node finds
+    //  its candidates in that node's run of the map
+    if(restricted_node_id) {
+      const Memory node_first = ID::make_memory(*restricted_node_id, 0).convert<Memory>();
+      if((it != map.end()) && (it->first < node_first))
+        it = map.lower_bound(node_first);
     }
-    bool found = false;
-    // shared cache, not mutated query
-    if(is_restricted_kind && (!is_restricted_node) && (!predicates.size()) &&
-       (restricted_min_capacity == 0)) {
-      // if the caches are invalid and not in the middle of a query, reset
-      if(!global_valid_cache) {
-        _mem_cache.clear();
-        global_valid_cache = true;
+    // the anchor's bounds are checked against the map's own entry, and a
+    //  candidate is looked up in its node's list only when the kind or the
+    //  other predicates need it: every memory in an affinity map is in the
+    //  model (MachineImpl::add_proc_mem_affinity and
+    //  enumerate_mem_mem_affinities add it first), and its node is in its
+    //  id. The candidates come in id order, so one node's are contiguous and
+    //  its list is looked up once
+    const bool need_info = restricted_kind.has_value() || (predicates.size() > 1);
+    bool have_node = false;
+    NodeID node = 0;
+    const std::map<Memory, MachineMemInfo *> *plist = NULL;
+    unsigned long visited = 0;
+    for(; it != map.end(); ++it) {
+      const Memory m = it->first;
+      const NodeID n = ID(m).memory_owner_node();
+      visited++;
+      if(restricted_node_id && (n != NodeID(*restricted_node_id)))
+        break; // past the node's run
+      if(((min_bandwidth != 0) && (it->second->bandwidth < min_bandwidth)) ||
+         ((max_latency != 0) && (it->second->latency > max_latency)))
+        continue;
+      if((restricted_min_capacity > 0) &&
+         (MemoryImpl::get_memory_size(machine->get_runtime_impl(), m) <
+          restricted_min_capacity))
+        continue;
+      if(need_info) {
+        if(!have_node || (n != node)) {
+          have_node = true;
+          node = n;
+          plist = candidate_list(n);
+        }
+        if(!plist)
+          continue; // none of the kind on this node
+        std::map<Memory, MachineMemInfo *>::const_iterator mit = plist->find(m);
+        if(mit == plist->end())
+          continue; // not of the kind
+        if(predicates.size() > 1) {
+          bool ok = true;
+          for(std::vector<MemoryQueryPredicate *>::const_iterator it2 =
+                  predicates.begin();
+              ok && (it2 != predicates.end()); ++it2)
+            ok = (*it2)->matches_predicate(machine, m, mit->second);
+          if(!ok)
+            continue;
+        }
       }
-      // if cache is not valid for this query
-      std::map<Memory::Kind, std::vector<Memory>>::const_iterator it;
-      it = _mem_cache.find(restricted_kind);
-      if(it != _mem_cache.end()) {
-        found = true;
-      }
-      // if not found - dynamically create the cache
-      // mem_cache may also be cleared/reset when dealing with resilience/elasticity
-      if(!found) {
-        std::map<NodeID, MachineNodeInfo *>::const_iterator it;
-        it = machine->nodeinfos.begin();
-        // iterate over all the nodes
-        while(it != machine->nodeinfos.end()) {
-          std::map<Memory::Kind, std::map<Memory, MachineMemInfo *>>::const_iterator it2 =
-              it->second->mem_by_kind.find(restricted_kind);
-          // find all the memories by memory kind
-          const std::map<Memory, MachineMemInfo *> *plist;
-          // if the list is not empty
-          if(it2 != it->second->mem_by_kind.end())
-            plist = &(it2->second);
-          else
-            plist = 0;
-          if(plist) {
-            found = true;
-            for(std::map<Memory, MachineMemInfo *>::const_iterator it3 = plist->begin();
-                it3 != plist->end(); ++it3)
-              (_mem_cache)[restricted_kind].push_back(it3->first);
+      if(!fn(m))
+        break;
+    }
+    mem_anchored_visits += visited;
+  }
+
+  // the caller holds the machine's reader lock
+  template <typename Fn>
+  void MemoryQueryImpl::for_each_anchored(Memory after, Fn &&fn) const
+  {
+    // a match has an affinity to every anchor, so any anchor's map holds
+    //  every match: the smallest is scanned, the processor's on a tie. A
+    //  target that is not in the model has no map, and nothing matches; nor
+    //  does anything match a conflicting query
+    if(conflict)
+      return;
+    const std::map<Memory, Machine::ProcessorMemoryAffinity *> *pmas = NULL;
+    if(anchor_proc) {
+      pmas = anchor_affinities(anchor_proc->target, false /*!local_only*/);
+      if(!pmas)
+        return;
+    }
+    const std::map<Memory, Machine::MemoryMemoryAffinity *> *mmas = NULL;
+    const AffinityAnchor<Memory> *anchor = NULL;
+    if(anchor_mem) {
+      mmas = anchor_sources(anchor_mem->target);
+      if(!mmas)
+        return;
+      anchor = &*anchor_mem;
+      if(predicates.size() > 1)
+        for(std::vector<MemoryQueryPredicate *>::const_iterator pit = predicates.begin();
+            pit != predicates.end(); ++pit) {
+          const AffinityAnchor<Memory> *other_anchor = (*pit)->memory_anchor();
+          if(!other_anchor)
+            continue;
+          const std::map<Memory, Machine::MemoryMemoryAffinity *> *other =
+              anchor_sources(other_anchor->target);
+          if(!other)
+            return;
+          if(other->size() < mmas->size()) {
+            mmas = other;
+            anchor = other_anchor;
           }
-          it++;
+        }
+    }
+    if(pmas && (!mmas || (pmas->size() <= mmas->size())))
+      scan_anchor(*pmas, anchor_proc->min_bandwidth, anchor_proc->max_latency, after, fn);
+    else
+      scan_anchor(*mmas, anchor->min_bandwidth, anchor->max_latency, after, fn);
+  }
+
+  Memory MemoryQueryImpl::anchored_first(void) const
+  {
+    mem_anchored++;
+    StripedRWLock::AutoReaderLock al(machine->mutex);
+    Memory found = Memory::NO_MEMORY;
+    for_each_anchored(Memory::NO_MEMORY, [&found](Memory m) {
+      found = m;
+      return false;
+    });
+    return found;
+  }
+
+  Memory MemoryQueryImpl::anchored_next(Memory after) const
+  {
+    mem_anchored++;
+    // nothing on this node follows a memory of another node, as in the walk
+    //  and in next_in_run()
+    if(restricted_node_id && (ID(after).memory_owner_node() != *restricted_node_id))
+      return Memory::NO_MEMORY;
+    StripedRWLock::AutoReaderLock al(machine->mutex);
+    Memory found = Memory::NO_MEMORY;
+    for_each_anchored(after, [&found](Memory m) {
+      found = m;
+      return false;
+    });
+    return found;
+  }
+
+  size_t MemoryQueryImpl::anchored_count_matches(void) const
+  {
+    mem_anchored++;
+    StripedRWLock::AutoReaderLock al(machine->mutex);
+    size_t count = 0;
+    for_each_anchored(Memory::NO_MEMORY, [&count](Memory) {
+      count++;
+      return true;
+    });
+    return count;
+  }
+
+  Memory MemoryQueryImpl::anchored_random(void) const
+  {
+    mem_anchored++;
+    StripedRWLock::AutoReaderLock al(machine->mutex);
+    Memory chosen = Memory::NO_MEMORY;
+    int count = 0;
+    for_each_anchored(Memory::NO_MEMORY, [&](Memory m) {
+      count++;
+      if((count == 1) || ((lrand48() % count) == 0))
+        chosen = m;
+      return true;
+    });
+    return chosen;
+  }
+
+  // the caller holds the machine's reader lock
+  bool MemoryQueryImpl::candidate_matches(Memory m) const
+  {
+    const NodeID node = ID(m).memory_owner_node();
+    if(restricted_node_id && (node != NodeID(*restricted_node_id)))
+      return false;
+    std::map<NodeID, MachineNodeInfo *>::const_iterator nit =
+        machine->nodeinfos.find(node);
+    if(nit == machine->nodeinfos.end())
+      return false;
+    const MachineMemInfo *info = NULL;
+    if(restricted_kind) {
+      std::map<Memory::Kind, std::map<Memory, MachineMemInfo *>>::const_iterator kit =
+          nit->second->mem_by_kind.find(*restricted_kind);
+      if(kit == nit->second->mem_by_kind.end())
+        return false;
+      std::map<Memory, MachineMemInfo *>::const_iterator mit = kit->second.find(m);
+      if(mit == kit->second.end())
+        return false;
+      info = mit->second;
+    } else {
+      std::map<Memory, MachineMemInfo *>::const_iterator mit = nit->second->mems.find(m);
+      if(mit == nit->second->mems.end())
+        return false;
+      info = mit->second;
+    }
+    if((restricted_min_capacity > 0) &&
+       (MemoryImpl::get_memory_size(machine->get_runtime_impl(), m) <
+        restricted_min_capacity))
+      return false;
+    for(std::vector<MemoryQueryPredicate *>::const_iterator it = predicates.begin();
+        it != predicates.end(); ++it)
+      if(!(*it)->matches_predicate(machine, m, info))
+        return false;
+    return true;
+  }
+
+  // The rest of cached_list(), for a query the shared cache covers (see
+  // ProcessorQueryImpl::cached_list_lookup).
+  const MemoryQueryImpl::CachedList *MemoryQueryImpl::cached_list_lookup() const
+  {
+    const unsigned generation = cache_invalid_count.load();
+    if(!cached_mem) {
+      const KindCache *kc = kind_cache.get(generation);
+      if(kc)
+        return attach(list_in(kc));
+    } else {
+      const AffinityCache *ac = affinity_cache.get(generation);
+      if(ac)
+        return attach(list_in(ac));
+    }
+    return cached_list_miss(generation);
+  }
+
+  const MemoryQueryImpl::CachedList *
+  MemoryQueryImpl::list_in(const AffinityCache *ac) const
+  {
+    const std::map<Memory, CachedList> &by_mem =
+        restricted_kind ? ac->by_kind_and_mem[*restricted_kind] : ac->by_mem;
+    std::map<Memory, CachedList>::const_iterator it = by_mem.find(*cached_mem);
+    return (it != by_mem.end()) ? &it->second : &ac->none;
+  }
+
+  const MemoryQueryImpl::CachedList *
+  MemoryQueryImpl::cached_list_miss(unsigned generation) const
+  {
+    if(!cached_mem) {
+      const KindCache *kc =
+          kind_cache.get_or_build(generation, cache_invalid_count,
+                                  [this](unsigned g) { return build_kind_cache(g); });
+      if(!kc)
+        return nullptr; // the machine changed underneath us; walk it instead
+      return attach(list_in(kc));
+    }
+    const AffinityCache *ac =
+        affinity_cache.get_or_build(generation, cache_invalid_count, [this](unsigned g) {
+          return build_affinity_cache(g);
+        });
+    if(!ac)
+      return nullptr;
+    return attach(list_in(ac));
+  }
+
+  MemoryQueryImpl::KindCache *MemoryQueryImpl::build_kind_cache(unsigned generation) const
+  {
+    KindCache *kc = new KindCache;
+    kc->generation = generation;
+    for(unsigned k = 0; k < NUM_MEMORY_KINDS; k++)
+      kc->by_kind[k].generation = generation;
+    kc->all.generation = generation;
+    {
+      StripedRWLock::AutoReaderLock al(machine->mutex);
+      for(std::map<NodeID, MachineNodeInfo *>::const_iterator it =
+              machine->nodeinfos.begin();
+          it != machine->nodeinfos.end(); ++it) {
+        for(std::map<Memory::Kind, std::map<Memory, MachineMemInfo *>>::const_iterator
+                it2 = it->second->mem_by_kind.begin();
+            it2 != it->second->mem_by_kind.end(); ++it2) {
+          if(unsigned(it2->first) >= NUM_MEMORY_KINDS)
+            continue;
+          std::vector<Memory> &items = kc->by_kind[it2->first].items;
+          for(std::map<Memory, MachineMemInfo *>::const_iterator it3 =
+                  it2->second.begin();
+              it3 != it2->second.end(); ++it3)
+            items.push_back(it3->first);
+        }
+        for(std::map<Memory, MachineMemInfo *>::const_iterator it2 =
+                it->second->mems.begin();
+            it2 != it->second->mems.end(); ++it2)
+          kc->all.items.push_back(it2->first);
+      }
+    }
+    for(unsigned k = 0; k < NUM_MEMORY_KINDS; k++)
+      std::sort(kc->by_kind[k].items.begin(), kc->by_kind[k].items.end());
+    std::sort(kc->all.items.begin(), kc->all.items.end());
+    return kc;
+  }
+
+  MemoryQueryImpl::AffinityCache *
+  MemoryQueryImpl::build_affinity_cache(unsigned generation) const
+  {
+    AffinityCache *ac = new AffinityCache;
+    ac->generation = generation;
+    ac->none.generation = generation;
+    {
+      // every edge out of every memory, as MemoryHasMemAffinityPredicate sees
+      //  them (same-node or not), filed under the memory it leads to
+      StripedRWLock::AutoReaderLock al(machine->mutex);
+      for(std::map<NodeID, MachineNodeInfo *>::const_iterator it =
+              machine->nodeinfos.begin();
+          it != machine->nodeinfos.end(); ++it) {
+        for(std::map<Memory::Kind, std::map<Memory, MachineMemInfo *>>::const_iterator
+                it2 = it->second->mem_by_kind.begin();
+            it2 != it->second->mem_by_kind.end(); ++it2) {
+          if(unsigned(it2->first) >= NUM_MEMORY_KINDS)
+            continue;
+          std::map<Memory, CachedList> &by_mem = ac->by_kind_and_mem[it2->first];
+          for(std::map<Memory, MachineMemInfo *>::const_iterator it3 =
+                  it2->second.begin();
+              it3 != it2->second.end(); ++it3) {
+            const std::map<Memory, Machine::MemoryMemoryAffinity *> &mmas =
+                it3->second->mmas_out.all;
+            for(std::map<Memory, Machine::MemoryMemoryAffinity *>::const_iterator it4 =
+                    mmas.begin();
+                it4 != mmas.end(); ++it4)
+              by_mem[it4->first].items.push_back(it3->first);
+          }
+        }
+        for(std::map<Memory, MachineMemInfo *>::const_iterator it2 =
+                it->second->mems.begin();
+            it2 != it->second->mems.end(); ++it2) {
+          const std::map<Memory, Machine::MemoryMemoryAffinity *> &mmas =
+              it2->second->mmas_out.all;
+          for(std::map<Memory, Machine::MemoryMemoryAffinity *>::const_iterator it3 =
+                  mmas.begin();
+              it3 != mmas.end(); ++it3)
+            ac->by_mem[it3->first].items.push_back(it2->first);
         }
       }
     }
-    if(found)
-      return &((_mem_cache)[restricted_kind]);
-    return NULL;
+    for(unsigned k = 0; k < NUM_MEMORY_KINDS; k++)
+      for(std::map<Memory, CachedList>::iterator it = ac->by_kind_and_mem[k].begin();
+          it != ac->by_kind_and_mem[k].end(); ++it) {
+        it->second.generation = generation;
+        std::sort(it->second.items.begin(), it->second.items.end());
+      }
+    for(std::map<Memory, CachedList>::iterator it = ac->by_mem.begin();
+        it != ac->by_mem.end(); ++it) {
+      it->second.generation = generation;
+      std::sort(it->second.items.begin(), it->second.items.end());
+    }
+    return ac;
   }
 
   bool MemoryQueryImpl::cached_query(Memory &mval, QueryType q) const
   {
-    bool is_valid = false;
     if(!Config::use_machine_query_cache)
-      return is_valid;
-
-#ifndef REALM_DISABLE_MACHINE_QUERY_CACHE
-    while(true) {
-      if(__sync_bool_compare_and_swap(&init, 0, 1)) {
-        std::vector<Memory> *clist = NULL;
-        if((clist = cached_list()) != NULL) {
-          is_valid = true;
-          switch(q) {
-          case QUERY_FIRST:
-            mval = clist->empty() ? Memory::NO_MEMORY : (*clist)[0];
-            break;
-          case QUERY_RANDOM:
-            mval = (*clist)[lrand48() % clist->size()];
-            break;
-          default:
-            // invalid query
-            abort();
-            break;
-          }
-        }
-        __sync_sub_and_fetch(&init, 1);
-        return is_valid;
-      }
+      return false;
+    const CachedList *clist = cached_list();
+    if(!clist)
+      return false;
+    const std::vector<Memory> &items = clist->items;
+    switch(q) {
+    case QUERY_FIRST:
+      if(!restricted_node_id) {
+        mval = items.empty() ? Memory::NO_MEMORY : items.front();
+        hint_position(items, 0);
+      } else
+        mval = first_in_run(items, *restricted_node_id, Memory::NO_MEMORY);
+      break;
+    case QUERY_RANDOM:
+      if(!restricted_node_id)
+        mval = items.empty() ? Memory::NO_MEMORY : items[lrand48() % items.size()];
+      else
+        mval = random_in_run(items, *restricted_node_id, Memory::NO_MEMORY);
+      break;
+    default:
+      log_query.fatal() << "unexpected cached query type " << int(q);
+      abort();
     }
-#else
-    return is_valid;
-#endif
+    return true;
   }
 
   bool MemoryQueryImpl::cached_query(Memory m, Memory &mval)
   {
-    bool is_valid = false;
     if(!Config::use_machine_query_cache)
-      return is_valid;
-
-#ifndef REALM_DISABLE_MACHINE_QUERY_CACHE
-    while(true) {
-      if(__sync_bool_compare_and_swap(&init, 0, 1)) {
-        if(invalid_count != cache_invalid_count) {
-          log_query.debug("memory cache_query: invalid cache  %u\n", cache_invalid_count);
-          return is_valid;
-        }
-        is_valid = true;
-        std::vector<Memory> *clist = NULL;
-        if((clist = cached_list()) != NULL) {
-          if(!valid_cache)
-            shared_cached_list = true;
-          cur_cached_list = clist;
-          mval = next(m);
-        } else
-          mval = mutated_cached_query(m);
-        __sync_sub_and_fetch(&init, 1);
-        return is_valid;
-      }
-    }
-#else
-    return is_valid;
-#endif
+      return false;
+    const CachedList *clist = cached_list();
+    if(!clist)
+      return false;
+    const std::vector<Memory> &items = clist->items;
+    if(!restricted_node_id)
+      mval = successor(items, m, Memory::NO_MEMORY);
+    else
+      mval = next_in_run(items, m, *restricted_node_id, Memory::NO_MEMORY);
+    return true;
   }
 
   bool MemoryQueryImpl::cached_query(size_t &count) const
   {
-    bool is_valid = false;
     if(!Config::use_machine_query_cache)
-      return is_valid;
-
-#ifndef REALM_DISABLE_MACHINE_QUERY_CACHE
-    while(true) {
-      if(__sync_bool_compare_and_swap(&init, 0, 1)) {
-        std::vector<Memory> *clist = NULL;
-        if((clist = cached_list()) != NULL) {
-          count = clist->size();
-          is_valid = true;
-        }
-        __sync_sub_and_fetch(&init, 1);
-        return is_valid;
-      }
-    }
-#else
-    return is_valid;
-#endif
+      return false;
+    const CachedList *clist = cached_list();
+    if(!clist)
+      return false;
+    count = restricted_node_id ? run_size(clist->items, *restricted_node_id)
+                               : clist->items.size();
+    return true;
   }
 
-  Memory MemoryQueryImpl::mutated_cached_query(Memory after)
+  const MemoryQueryImpl::CachedList *MemoryQueryImpl::own_list() const
   {
-    // if we have a valid_mutated_cache list
-    Memory mval = Memory::NO_MEMORY;
-    bool first_time = true;
-    if(valid_cache) {
-      mval = next(after);
-      log_query.debug("mutated_cached_query: memory output id: [valid cache] = %llx\n",
-                      mval.id);
-      return mval;
+    // see ProcessorQueryImpl::own_list
+    const CachedList *list = attached_list();
+    if(list)
+      return list;
+    AutoLock<UnfairMutex> al(build_mutex);
+    list = attached_list();
+    if(list)
+      return list;
+    CachedList *built;
+    std::unique_ptr<CachedList> heap;
+    if(!first_own) {
+      built = &first_own.emplace();
+    } else {
+      heap.reset(new CachedList);
+      built = heap.get();
     }
-    valid_cache = true;
-    // if this is not pointing to a persistent list
-    if(cur_cached_list && !shared_cached_list) {
-      delete cur_cached_list;
-      cur_cached_list = NULL;
+    built->generation = cache_invalid_count.load();
+    build_own_list(built->items);
+    if(heap)
+      own_lists.push_back(std::move(heap));
+    return attach(built);
+  }
+
+  // see ProcessorQueryImpl::own_list_next
+  Memory MemoryQueryImpl::own_list_next(Memory after) const
+  {
+    const std::vector<Memory> &items = own_list()->items;
+    if(restricted_node_id)
+      return next_in_run(items, after, *restricted_node_id, Memory::NO_MEMORY);
+    return successor(items, after, Memory::NO_MEMORY);
+  }
+
+  void MemoryQueryImpl::build_own_list(std::vector<Memory> &result) const
+  {
+    if(conflict)
+      return; // no matches, and no best among them
+    if(best_proc_affinity_cost.has_value() || best_mem_affinity_cost.has_value())
+      build_best_affinity_list(result);
+    else
+      build_match_list(result);
+  }
+
+  void MemoryQueryImpl::build_match_list(std::vector<Memory> &result) const
+  {
+    StripedRWLock::AutoReaderLock al(machine->mutex);
+    if(anchored()) {
+      mem_anchored++;
+      for_each_anchored(Memory::NO_MEMORY, [&result](Memory m) {
+        result.push_back(m);
+        return true;
+      });
+      return;
     }
-    shared_cached_list = false;
-    // general mutated query
-    cur_cached_list = new std::vector<Memory>();
-    // enter the first element
-    cur_cached_list->push_back(after);
-    cur_index = 1;
+    // otherwise the walk of count_matches(), collecting
+    mem_walks++;
     std::map<NodeID, MachineNodeInfo *>::const_iterator it;
-    // start where we left off
-    it = machine->nodeinfos.find(ID(after).memory_owner_node());
+    if(restricted_node_id)
+      it = machine->nodeinfos.lower_bound(NodeID(*restricted_node_id));
+    else
+      it = machine->nodeinfos.begin();
     while(it != machine->nodeinfos.end()) {
-      if(is_restricted_node && (it->first != restricted_node_id))
+      if(restricted_node_id && (it->first != NodeID(*restricted_node_id)))
         break;
       const std::map<Memory, MachineMemInfo *> *plist;
-      if(is_restricted_kind) {
+      if(restricted_kind) {
         std::map<Memory::Kind, std::map<Memory, MachineMemInfo *>>::const_iterator it2 =
-            it->second->mem_by_kind.find(restricted_kind);
-        if(it2 != it->second->mem_by_kind.end())
-          plist = &(it2->second);
-        else
-          plist = 0;
+            it->second->mem_by_kind.find(*restricted_kind);
+        plist = (it2 != it->second->mem_by_kind.end()) ? &(it2->second) : 0;
       } else
         plist = &(it->second->mems);
-
-      if(plist) {
-        std::map<Memory, MachineMemInfo *>::const_iterator it2;
-        // same node?  if so, skip past ones we've done
-        if(it->first == NodeID(ID(after).memory_owner_node()))
-          it2 = plist->upper_bound(after);
-        else
-          it2 = plist->begin();
-        while(it2 != plist->end()) {
-          size_t it2_capacity =
-              MemoryImpl::get_memory_size(machine->get_runtime_impl(), it2->first);
-          bool ok = ((restricted_min_capacity == 0) ||
-                     (it2_capacity >= restricted_min_capacity));
+      if(plist)
+        for(std::map<Memory, MachineMemInfo *>::const_iterator it2 = plist->begin();
+            it2 != plist->end(); ++it2) {
+          bool ok =
+              ((restricted_min_capacity == 0) ||
+               (MemoryImpl::get_memory_size(machine->get_runtime_impl(), it2->first) >=
+                restricted_min_capacity));
           for(std::vector<MemoryQueryPredicate *>::const_iterator it3 =
                   predicates.begin();
               ok && (it3 != predicates.end()); it3++)
             ok = (*it3)->matches_predicate(machine, it2->first, it2->second);
-          if(ok) {
-            if(first_time) {
-              mval = it2->first;
-              first_time = false;
-            }
-            cur_cached_list->push_back(it2->first);
-          }
-          // try next memory (if it exists)
-          ++it2;
+          if(ok)
+            result.push_back(it2->first);
         }
-      }
-      // try the next node (if it exists)
       ++it;
     }
-    return mval;
   }
 
-  Memory MemoryQueryImpl::build_best_affinity_cache() const
+  void MemoryQueryImpl::build_best_affinity_list(std::vector<Memory> &result) const
   {
-    // Check if the machine model has been invalidated since this query was created
-    if(invalid_count != cache_invalid_count) {
-      // Cache is invalid, update the invalid_count and clear any stale cache
-      invalid_count = cache_invalid_count;
-      valid_cache = false;
-      if(cur_cached_list && !shared_cached_list) {
-        delete cur_cached_list;
-        cur_cached_list = nullptr;
+    // the whole walk reads the machine model
+    StripedRWLock::AutoReaderLock al(machine->mutex);
+
+    if(best_proc_affinity_cost.has_value()) {
+      // only memories with a local affinity to the processor can score, so walk
+      // that processor's affinity map instead of every memory of the kind. With
+      // a memory target as well, a candidate must also have a same-node
+      // affinity from that memory, looked up in the target's outgoing map; a
+      // target that is not in the machine model ("no memory" included) gives
+      // no result, like a processor target that is not
+      std::optional<int> best_score;
+      std::vector<Memory> candidates;
+      const std::map<Memory, Machine::MemoryMemoryAffinity *> *mmas = NULL;
+      if(best_mem_affinity_cost.has_value()) {
+        mmas = local_mem_affinities(best_mem_affinity_cost->memory);
+        if(!mmas)
+          return;
       }
+      const std::map<Memory, Machine::ProcessorMemoryAffinity *> *pmas =
+          anchor_affinities(best_proc_affinity_cost->proc, true /*local_only*/);
+      if(pmas) {
+        for(std::map<Memory, Machine::ProcessorMemoryAffinity *>::const_iterator it =
+                pmas->begin();
+            it != pmas->end(); ++it) {
+          if(!candidate_matches(it->first))
+            continue;
+          int score =
+              (it->second->bandwidth * best_proc_affinity_cost->bandwidth_weight) +
+              (it->second->latency * best_proc_affinity_cost->latency_weight);
+          if(mmas) {
+            std::map<Memory, Machine::MemoryMemoryAffinity *>::const_iterator mit =
+                mmas->find(it->first);
+            if(mit == mmas->end())
+              continue;
+            score += (mit->second->bandwidth * best_mem_affinity_cost->bandwidth_weight) +
+                     (mit->second->latency * best_mem_affinity_cost->latency_weight);
+          }
+          if(!best_score || (score > *best_score)) {
+            best_score = score;
+            candidates.clear();
+            candidates.push_back(it->first);
+          } else if(score == *best_score) {
+            candidates.push_back(it->first);
+          }
+        }
+      }
+      // the affinity map is keyed by memory, so this is already sorted
+      result = std::move(candidates);
+      return;
     }
 
-    // If we already have a valid cache, just return the first element
-    if(valid_cache && cur_cached_list) {
-      return cur_cached_list->empty() ? Memory::NO_MEMORY : cur_cached_list->front();
-    }
-
-    // Clean up any existing cache before allocating a new one
-    if(cur_cached_list && !shared_cached_list) {
-      delete cur_cached_list;
-      cur_cached_list = nullptr;
-    }
-
-    // Allocate the instance-specific cache
-    shared_cached_list = false;
-    cur_cached_list = new std::vector<Memory>();
-    valid_cache = true;
-
+    // only best_affinity_to(Memory): as above, only memories with a same-node
+    //  affinity from the target can score, so the candidates are the target's
+    //  local outgoing affinity map; the node, kind, capacity and predicate
+    //  restrictions are applied to each
+    REALM_ASSERT(best_mem_affinity_cost.has_value());
     std::optional<int> best_score;
-    std::vector<Memory> candidates_with_best_score;
-
-    // Iterate through all candidates matching other predicates
-    std::map<NodeID, MachineNodeInfo *>::const_iterator it;
-    if(is_restricted_node) {
-      it = machine->nodeinfos.lower_bound(restricted_node_id);
-    } else {
-      it = machine->nodeinfos.begin();
+    std::vector<Memory> candidates;
+    const Memory target = best_mem_affinity_cost->memory;
+    if(restricted_node_id && target.exists() &&
+       (ID(target).memory_owner_node() != *restricted_node_id))
+      return; // the candidates are all on the target's node
+    const std::map<Memory, Machine::MemoryMemoryAffinity *> *mmas =
+        local_mem_affinities(target); // null for "no memory" (see above)
+    if(!mmas)
+      return;
+    for(std::map<Memory, Machine::MemoryMemoryAffinity *>::const_iterator it =
+            mmas->begin();
+        it != mmas->end(); ++it) {
+      if(!candidate_matches(it->first))
+        continue;
+      int score = (it->second->bandwidth * best_mem_affinity_cost->bandwidth_weight) +
+                  (it->second->latency * best_mem_affinity_cost->latency_weight);
+      if(!best_score || (score > *best_score)) {
+        best_score = score;
+        candidates.clear();
+        candidates.push_back(it->first);
+      } else if(score == *best_score) {
+        candidates.push_back(it->first);
+      }
     }
-
-    while(it != machine->nodeinfos.end()) {
-      if(is_restricted_node && (it->first != restricted_node_id)) {
-        break;
-      }
-
-      const std::map<Memory, MachineMemInfo *> *plist;
-      if(is_restricted_kind) {
-        std::map<Memory::Kind, std::map<Memory, MachineMemInfo *>>::const_iterator it2 =
-            it->second->mem_by_kind.find(restricted_kind);
-        if(it2 != it->second->mem_by_kind.end()) {
-          plist = &(it2->second);
-        } else {
-          plist = 0;
-        }
-      } else {
-        plist = &(it->second->mems);
-      }
-
-      if(plist) {
-        std::map<Memory, MachineMemInfo *>::const_iterator it2 = plist->begin();
-        std::vector<Machine::ProcessorMemoryAffinity> best_proc_affinities;
-        std::vector<Machine::MemoryMemoryAffinity> best_mem_affinities;
-        while(it2 != plist->end()) {
-          size_t it2_capacity =
-              MemoryImpl::get_memory_size(machine->get_runtime_impl(), it2->first);
-          bool ok = ((restricted_min_capacity == 0) ||
-                     (it2_capacity >= restricted_min_capacity));
-          // Check all non-best-affinity predicates
-          for(std::vector<MemoryQueryPredicate *>::const_iterator it3 =
-                  predicates.begin();
-              ok && (it3 != predicates.end()); it3++) {
-            ok = (*it3)->matches_predicate(machine, it2->first, it2->second);
-          }
-
-          if(ok) {
-            // Calculate affinity score for this candidate
-            int score = 0;
-            bool has_required_affinity = true;
-            // Add processor affinity score if specified
-            if(best_proc_affinity_cost.has_value()) {
-              if(best_proc_affinities.empty()) {
-                machine->get_proc_mem_affinity(best_proc_affinities,
-                                               best_proc_affinity_cost->proc);
-              }
-              bool found_proc_affinity = false;
-              for(const Machine::ProcessorMemoryAffinity &affinity :
-                  best_proc_affinities) {
-                if(affinity.m == it2->first) {
-                  score +=
-                      (affinity.bandwidth * best_proc_affinity_cost->bandwidth_weight) +
-                      (affinity.latency * best_proc_affinity_cost->latency_weight);
-                  found_proc_affinity = true;
-                  break;
-                }
-              }
-              // If we require proc affinity but didn't find it, skip this candidate
-              if(!found_proc_affinity) {
-                has_required_affinity = false;
-              }
-            }
-
-            // Add memory affinity score if specified
-            if(has_required_affinity && best_mem_affinity_cost.has_value()) {
-              if(best_mem_affinities.empty()) {
-                machine->get_mem_mem_affinity(best_mem_affinities,
-                                              best_mem_affinity_cost->memory);
-              }
-              bool found_mem_affinity = false;
-              for(const Machine::MemoryMemoryAffinity &affinity : best_mem_affinities) {
-                if(affinity.m2 == it2->first) {
-                  score +=
-                      (affinity.bandwidth * best_mem_affinity_cost->bandwidth_weight) +
-                      (affinity.latency * best_mem_affinity_cost->latency_weight);
-                  found_mem_affinity = true;
-                  break;
-                }
-              }
-              // If we require mem affinity but didn't find it, skip this candidate
-              if(!found_mem_affinity) {
-                has_required_affinity = false;
-              }
-            }
-
-            // Only consider this candidate if it has all required affinities
-            if(has_required_affinity) {
-              if(!best_score || score > *best_score) {
-                best_score = score;
-                candidates_with_best_score.clear();
-                candidates_with_best_score.push_back(it2->first);
-              } else if(score == *best_score) {
-                candidates_with_best_score.push_back(it2->first);
-              }
-            }
-          }
-          ++it2;
-        }
-      }
-      ++it;
-    }
-
-    // Store only the best candidates in the cache
-    *cur_cached_list = std::move(candidates_with_best_score);
-
-    return cur_cached_list->empty() ? Memory::NO_MEMORY : cur_cached_list->front();
+    // the affinity map is keyed by memory, so this is already sorted
+    result = std::move(candidates);
   }
 
   Memory MemoryQueryImpl::first_match(void) const
   {
 #if USE_OLD_AFFINITIES
-    if(is_restricted_node && (restricted_node_id < 0))
+    if(conflict)
       return Memory::NO_MEMORY;
     Memory lowest = Memory::NO_MEMORY;
     {
@@ -3089,11 +3771,10 @@ namespace Realm {
               machine->proc_mem_affinities.begin();
           it != machine->proc_mem_affinities.end(); it++) {
         Memory m = (*it).m;
-        if(is_restricted_node &&
-           (ID(m).memory_owner_node() != (unsigned)restricted_node_id))
+        if(restricted_node_id && (ID(m).memory_owner_node() != *restricted_node_id))
           continue;
         Memory::Kind m_kind = MemoryImpl::get_memory_kind(machine->get_runtime_impl(), m);
-        if(is_restricted_kind && (m_kind != restricted_kind))
+        if(restricted_kind && (m_kind != *restricted_kind))
           continue;
         size_t m_capacity = MemoryImpl::get_memory_size(machine->get_runtime_impl(), m);
         if((restricted_min_capacity > 0) && (m_capacity < restricted_min_capacity))
@@ -3112,26 +3793,44 @@ namespace Realm {
     // If best affinity is specified, we need to collect all candidates
     // and filter by best affinity cost
     if(best_proc_affinity_cost.has_value() || best_mem_affinity_cost.has_value()) {
-      return build_best_affinity_cache();
+      const std::vector<Memory> &best = own_list()->items;
+      hint_position(best, 0);
+      return best.empty() ? Memory::NO_MEMORY : best.front();
     }
 
+    // a query anchored on a processor is never one the shared cache covers
+    //  (its predicates are not the one lone memory affinity) and, best
+    //  affinity having been handled above, never holds a list of its own
+    //  (see cache_next), so it goes straight to that processor's affinity map
+    if(anchor_proc)
+      return anchored_first();
     Memory mval = Memory::NO_MEMORY;
     if(cached_query(mval, QUERY_FIRST))
       return mval;
+    // a query with affinity predicates that the shared cache does not serve:
+    //  the candidates are the entries of the anchor's affinity map, in id
+    //  order like the walk's (see ProcessorQueryImpl::first_match)
+    if(anchored())
+      return anchored_first();
+    // a conflicting query matches nothing, so there is nothing to walk
+    if(conflict)
+      return Memory::NO_MEMORY;
 
+    mem_walks++;
+    StripedRWLock::AutoReaderLock al(machine->mutex);
     std::map<NodeID, MachineNodeInfo *>::const_iterator it;
-    if(is_restricted_node)
-      it = machine->nodeinfos.lower_bound(restricted_node_id);
+    if(restricted_node_id)
+      it = machine->nodeinfos.lower_bound(NodeID(*restricted_node_id));
     else
       it = machine->nodeinfos.begin();
     while(it != machine->nodeinfos.end()) {
-      if(is_restricted_node && (it->first != restricted_node_id))
+      if(restricted_node_id && (it->first != NodeID(*restricted_node_id)))
         break;
 
       const std::map<Memory, MachineMemInfo *> *plist;
-      if(is_restricted_kind) {
+      if(restricted_kind) {
         std::map<Memory::Kind, std::map<Memory, MachineMemInfo *>>::const_iterator it2 =
-            it->second->mem_by_kind.find(restricted_kind);
+            it->second->mem_by_kind.find(*restricted_kind);
         if(it2 != it->second->mem_by_kind.end())
           plist = &(it2->second);
         else
@@ -3140,7 +3839,8 @@ namespace Realm {
         plist = &(it->second->mems);
 
       if(plist) {
-        if((is_restricted_node) && (!predicates.size()))
+        if(restricted_node_id && predicates.empty() && (restricted_min_capacity == 0) &&
+           !plist->empty())
           return plist->begin()->first;
 
         std::map<Memory, MachineMemInfo *>::const_iterator it2 = plist->begin();
@@ -3173,7 +3873,7 @@ namespace Realm {
     if(!after.exists())
       return Memory::NO_MEMORY;
 #ifdef USE_OLD_AFFINITIES
-    if(is_restricted_node && (restricted_node_id < 0))
+    if(conflict)
       return Memory::NO_MEMORY;
     Memory lowest = Memory::NO_MEMORY;
     {
@@ -3185,11 +3885,10 @@ namespace Realm {
         Memory m = (*it).m;
         if(m.id <= after.id)
           continue;
-        if(is_restricted_node &&
-           (ID(m).memory_owner_node() != (unsigned)restricted_node_id))
+        if(restricted_node_id && (ID(m).memory_owner_node() != *restricted_node_id))
           continue;
         Memory::Kind m_kind = MemoryImpl::get_memory_kind(machine->get_runtime_impl(), m);
-        if(is_restricted_kind && (m_kind != restricted_kind))
+        if(restricted_kind && (m_kind != *restricted_kind))
           continue;
         size_t m_capacity = MemoryImpl::get_memory_size(machine->get_runtime_impl(), m);
         if((restricted_min_capacity > 0) && (m_capacity < restricted_min_capacity))
@@ -3204,34 +3903,28 @@ namespace Realm {
     }
     return lowest;
 #else
-    // If best affinity is specified, the results should already be in the Level 2 cache
-    // from first_match(). Just iterate through the cached list.
-    if(best_proc_affinity_cost.has_value() || best_mem_affinity_cost.has_value()) {
-      // If cache not built yet, build it now
-      if(!valid_cache || !cur_cached_list) {
-        build_best_affinity_cache();
-      }
+    // best affinity: see ProcessorQueryImpl::next_match
+    if(best_proc_affinity_cost.has_value() || best_mem_affinity_cost.has_value())
+      return own_list_next(after);
 
-      // Find the next memory in the cache after the given one
-      for(size_t i = 0; i < cur_cached_list->size(); ++i) {
-        if(cur_cached_list->at(i).id > after.id) {
-          return cur_cached_list->at(i);
-        }
-      }
-      return Memory::NO_MEMORY;
-    }
+    if(anchored())
+      return anchored_next(after);
+    if(conflict)
+      return Memory::NO_MEMORY; // see first_match
 
+    mem_walks++;
+    StripedRWLock::AutoReaderLock al(machine->mutex);
     std::map<NodeID, MachineNodeInfo *>::const_iterator it;
     // start where we left off
     it = machine->nodeinfos.find(ID(after).memory_owner_node());
     while(it != machine->nodeinfos.end()) {
-      if(is_restricted_node && (it->first != restricted_node_id))
+      if(restricted_node_id && (it->first != NodeID(*restricted_node_id)))
         break;
 
       const std::map<Memory, MachineMemInfo *> *plist;
-      if(is_restricted_kind) {
+      if(restricted_kind) {
         std::map<Memory::Kind, std::map<Memory, MachineMemInfo *>>::const_iterator it2 =
-            it->second->mem_by_kind.find(restricted_kind);
+            it->second->mem_by_kind.find(*restricted_kind);
         if(it2 != it->second->mem_by_kind.end())
           plist = &(it2->second);
         else
@@ -3270,37 +3963,31 @@ namespace Realm {
 #endif
   }
 
-  Memory MemoryQueryImpl::next(Memory after)
-  {
-    Memory nextp = Memory::NO_MEMORY;
-    if(!cur_cached_list)
-      return nextp;
-    if(!cur_cached_list->size())
-      return nextp;
-    if(cur_cached_list->front() == after)
-      cur_index = 1;
-    else
-      ++cur_index;
-    if(cur_index < cur_cached_list->size())
-      nextp = cur_cached_list->at(cur_index);
-    return nextp;
-  }
-
   Memory MemoryQueryImpl::cache_next(Memory after)
   {
     log_query.debug("cache_next: memory input id =  %llx\n", after.id);
     Memory mval = Memory::NO_MEMORY;
     if(cached_query(after, mval))
       return mval;
-    else
-      // caches may be invalidated in the middle of a query
-      return next_match(after);
+    if(shared_cache_covers())
+      return next_match(after); // see ProcessorQueryImpl::cache_next
+    // a query anchored on a processor - and not a best-affinity query, whose
+    //  own list of the best is what must be (re)built here - steps through
+    //  the few memories that processor reaches: cheaper than building a list
+    //  of them (an iteration over them is four or five steps). Every other
+    //  uncovered query builds its list, see ProcessorQueryImpl::cache_next.
+    //  (The probe above stays first: a test on this path would cost every
+    //  cached step a load and a branch)
+    if(anchor_proc && !best_proc_affinity_cost.has_value() &&
+       !best_mem_affinity_cost.has_value())
+      return anchored_next(after);
+    return own_list_next(after);
   }
 
   size_t MemoryQueryImpl::count_matches(void) const
   {
 #ifdef USE_OLD_AFFINITIES
-    if(is_restricted_node && (restricted_node_id < 0))
+    if(conflict)
       return 0;
     std::set<Memory> pset;
     {
@@ -3310,11 +3997,10 @@ namespace Realm {
               machine->proc_mem_affinities.begin();
           it != machine->proc_mem_affinities.end(); it++) {
         Memory m = (*it).m;
-        if(is_restricted_node &&
-           (ID(m).memory_owner_node() != (unsigned)restricted_node_id))
+        if(restricted_node_id && (ID(m).memory_owner_node() != *restricted_node_id))
           continue;
         Memory::Kind m_kind = MemoryImpl::get_memory_kind(machine->get_runtime_impl(), m);
-        if(is_restricted_kind && (m_kind != restricted_kind))
+        if(restricted_kind && (m_kind != *restricted_kind))
           continue;
         size_t m_capacity = MemoryImpl::get_memory_size(machine->get_runtime_impl(), m);
         if((restricted_min_capacity > 0) && (m_capacity < restricted_min_capacity))
@@ -3331,29 +4017,33 @@ namespace Realm {
 #else
     // If best affinity is specified, use the Level 2 cache
     if(best_proc_affinity_cost.has_value() || best_mem_affinity_cost.has_value()) {
-      // If cache not built yet, build it now
-      if(!valid_cache || !cur_cached_list) {
-        build_best_affinity_cache();
-      }
-      return cur_cached_list->size();
+      return own_list()->items.size();
     }
 
+    if(anchor_proc)
+      return anchored_count_matches(); // see first_match
     size_t count = 0;
     if(cached_query(count))
       return count;
+    if(anchored())
+      return anchored_count_matches();
+    if(conflict)
+      return 0; // see first_match
+    mem_walks++;
+    StripedRWLock::AutoReaderLock al(machine->mutex);
     std::map<NodeID, MachineNodeInfo *>::const_iterator it;
-    if(is_restricted_node)
-      it = machine->nodeinfos.lower_bound(restricted_node_id);
+    if(restricted_node_id)
+      it = machine->nodeinfos.lower_bound(NodeID(*restricted_node_id));
     else
       it = machine->nodeinfos.begin();
     while(it != machine->nodeinfos.end()) {
-      if(is_restricted_node && (it->first != restricted_node_id))
+      if(restricted_node_id && (it->first != NodeID(*restricted_node_id)))
         break;
 
       const std::map<Memory, MachineMemInfo *> *plist;
-      if(is_restricted_kind) {
+      if(restricted_kind) {
         std::map<Memory::Kind, std::map<Memory, MachineMemInfo *>>::const_iterator it2 =
-            it->second->mem_by_kind.find(restricted_kind);
+            it->second->mem_by_kind.find(*restricted_kind);
         if(it2 != it->second->mem_by_kind.end())
           plist = &(it2->second);
         else
@@ -3398,7 +4088,7 @@ namespace Realm {
   {
     Memory chosen = Memory::NO_MEMORY;
 #ifdef USE_OLD_AFFINITIES
-    if(is_restricted_node && (restricted_node_id < 0))
+    if(conflict)
       return Memory::NO_MEMORY;
     int count = 0;
     {
@@ -3408,11 +4098,10 @@ namespace Realm {
               machine->proc_mem_affinities.begin();
           it != machine->proc_mem_affinities.end(); it++) {
         Memory m = (*it).m;
-        if(is_restricted_node &&
-           (ID(m).memory_owner_node() != (unsigned)restricted_node_id))
+        if(restricted_node_id && (ID(m).memory_owner_node() != *restricted_node_id))
           continue;
         Memory::Kind m_kind = MemoryImpl::get_memory_kind(machine->get_runtime_impl(), m);
-        if(is_restricted_kind && (m_kind != restricted_kind))
+        if(restricted_kind && (m_kind != *restricted_kind))
           continue;
         size_t m_capacity = MemoryImpl::get_memory_size(machine->get_runtime_impl(), m);
         if((restricted_min_capacity > 0) && (m_capacity < restricted_min_capacity))
@@ -3432,36 +4121,40 @@ namespace Realm {
     // If best affinity is specified, the results should be in the Level 2 cache
     // Pick randomly from those
     if(best_proc_affinity_cost.has_value() || best_mem_affinity_cost.has_value()) {
-      // If cache not built yet, build it now
-      if(!valid_cache || !cur_cached_list) {
-        build_best_affinity_cache();
-      }
-
-      if(!cur_cached_list->empty()) {
-        size_t idx = lrand48() % cur_cached_list->size();
-        return cur_cached_list->at(idx);
+      const std::vector<Memory> &best = own_list()->items;
+      if(!best.empty()) {
+        size_t idx = lrand48() % best.size();
+        return best[idx];
       }
       return Memory::NO_MEMORY;
     }
 
+    if(anchor_proc)
+      return anchored_random(); // see first_match
     Memory mval = Memory::NO_MEMORY;
     if(cached_query(mval, QUERY_RANDOM))
       return mval;
+    if(anchored())
+      return anchored_random();
+    if(conflict)
+      return Memory::NO_MEMORY; // see first_match
 
+    mem_walks++;
+    StripedRWLock::AutoReaderLock al(machine->mutex);
     size_t count = 0;
     std::map<NodeID, MachineNodeInfo *>::const_iterator it;
-    if(is_restricted_node)
-      it = machine->nodeinfos.lower_bound(restricted_node_id);
+    if(restricted_node_id)
+      it = machine->nodeinfos.lower_bound(NodeID(*restricted_node_id));
     else
       it = machine->nodeinfos.begin();
     while(it != machine->nodeinfos.end()) {
-      if(is_restricted_node && (it->first != restricted_node_id))
+      if(restricted_node_id && (it->first != NodeID(*restricted_node_id)))
         break;
 
       const std::map<Memory, MachineMemInfo *> *plist;
-      if(is_restricted_kind) {
+      if(restricted_kind) {
         std::map<Memory::Kind, std::map<Memory, MachineMemInfo *>>::const_iterator it2 =
-            it->second->mem_by_kind.find(restricted_kind);
+            it->second->mem_by_kind.find(*restricted_kind);
         if(it2 != it->second->mem_by_kind.end())
           plist = &(it2->second);
         else

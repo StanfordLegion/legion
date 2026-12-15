@@ -33,7 +33,7 @@ namespace TestConfig {
   size_t sysmem = 16*1024*1024;
 
   size_t numa_mem_size = 2 * 1024 * 1024;
-  size_t numa_nocpu_mem_size = 1 * 1024 * 1024;
+  ssize_t numa_nocpu_mem_size = 1 * 1024 * 1024;
   int num_numa_cpus = 1;
 
   int ngpus = 1;
@@ -81,7 +81,7 @@ void top_level_task(const Task *task,
       ret_value = numa_config->get_resource("numa_mems", numa_mems);
       if (ret_value == REALM_SUCCESS) {
         size_t numa_mem_size = 0;
-        size_t numa_nocpu_mem_size = 0;
+        ssize_t numa_nocpu_mem_size = 0;
         int num_numa_cpus = 0;
         ret_value = numa_config->get_property("numamem", numa_mem_size);
         assert(ret_value == REALM_SUCCESS);
@@ -92,7 +92,7 @@ void top_level_task(const Task *task,
         // test wrong property
         ret_value = numa_config->get_property("get_error_numa", wrong_config);
         assert(ret_value == REALM_MODULE_CONFIG_ERROR_INVALID_NAME);
-        log_app.print("numa numamem %zu, numa_nocpumem %zu, numacpsus %d", 
+        log_app.print("numa numamem %zu, numa_nocpumem %zd, numacpsus %d",
           numa_mem_size, numa_nocpu_mem_size, num_numa_cpus);
       } else {
         log_app.warning("numa is not available");
@@ -279,7 +279,7 @@ int main(int argc, char **argv)
     if (ret_value == REALM_SUCCESS) {
       ret_value = numa_config->set_property<size_t>("numamem", TestConfig::numa_mem_size);
       assert(ret_value == REALM_SUCCESS);
-      ret_value = numa_config->set_property<size_t>("numa_nocpumem", TestConfig::numa_nocpu_mem_size);
+      ret_value = numa_config->set_property<ssize_t>("numa_nocpumem", TestConfig::numa_nocpu_mem_size);
       assert(ret_value == REALM_SUCCESS);
       ret_value = numa_config->set_property<int>("numacpus", TestConfig::num_numa_cpus);
       assert(ret_value == REALM_SUCCESS);

@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Stanford University, NVIDIA Corporation
+ * Copyright 2026 Stanford University, NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -286,6 +286,31 @@ namespace Realm {
   //
   // class Clock::TimescaleConverter
 
+#ifndef REALM_HAS_INT128
+  namespace {
+    // computes floor(2^32 * num / den) without 128-bit integers, for a result
+    //  that fits in 64 bits - the integer part directly, then the 32
+    //  fractional bits by long division of the remainder
+    uint64_t fixed_point_ratio(uint64_t num, uint64_t den)
+    {
+      uint64_t quotient = num / den;
+      uint64_t remainder = num % den;
+      for(int i = 0; i < 32; i++) {
+        // doubling the remainder (< den) can overflow, so compare it against
+        //  what it would have to exceed instead
+        if(remainder >= (den - remainder)) {
+          quotient = (quotient << 1) + 1;
+          remainder -= (den - remainder);
+        } else {
+          quotient <<= 1;
+          remainder <<= 1;
+        }
+      }
+      return quotient;
+    }
+  }; // namespace
+#endif
+
   Clock::TimescaleConverter::TimescaleConverter()
     : a_zero(0)
     , b_zero(0)
@@ -318,30 +343,39 @@ namespace Realm {
     slope_a_to_b = a_to_b_128;
     slope_b_to_a = b_to_a_128;
 #else
-    // do this by first computing the integer part (ok due to ratio check):
-    //   slope_int = 2^32 * (b/a)
-    // and then correcting with the fractional part (which won't overflow)
-    //   slope = slope_int + ((b - a * slope_int) / a)
-    slope_a_to_b = (b_delta / a_delta) << 32;
-    slope_a_to_b += ((b_delta << 32) - a_delta * slope_a_to_b) / a_delta;
-    slope_b_to_a = (a_delta / b_delta) << 32;
-    slope_b_to_a += ((a_delta << 32) - b_delta * slope_b_to_a) / b_delta;
+    // the integer parts are less than 2^16 due to the ratio check, so the
+    //  slopes fit in 64 bits
+    slope_a_to_b = fixed_point_ratio(b_delta, a_delta);
+    slope_b_to_a = fixed_point_ratio(a_delta, b_delta);
 #endif
 
     a_zero = ta1;
     b_zero = tb1;
 
 #ifdef DEBUG_REALM
-    // sanity-check
+    // sanity-check the conversions against the calibration points - with
+    //  slopes truncated to 32.32 fixed point, converting an interval of d
+    //  units is exact for d <= 2^31, but can be off by up to
+    //  round((d - 1) / 2^32) units beyond that (e.g. a fixed tsc frequency
+    //  above 2^31 Hz, or a calibration window stretched by a descheduled
+    //  thread)
     uint64_t tb3 = convert_forward_absolute(ta2);
     uint64_t ta3 = convert_reverse_absolute(tb2);
     int64_t db_plus = convert_forward_delta(a_delta);
     int64_t db_minus = convert_forward_delta(-((int64_t)a_delta));
     int64_t da_plus = convert_reverse_delta(b_delta);
     int64_t da_minus = convert_reverse_delta(-((int64_t)b_delta));
-    assert((ta2 == ta3) && (tb2 == tb3) && (db_plus == (int64_t)b_delta) &&
-           (-db_minus == (int64_t)b_delta) && (da_plus == (int64_t)a_delta) &&
-           (-da_minus == (int64_t)a_delta));
+    auto max_error = [](uint64_t d) -> uint64_t { return (((d - 1) >> 31) + 1) >> 1; };
+    auto within = [](uint64_t x, uint64_t expected, uint64_t tolerance) {
+      return ((x > expected) ? (x - expected) : (expected - x)) <= tolerance;
+    };
+    uint64_t a_tol = max_error(b_delta); // b_delta converted to a
+    uint64_t b_tol = max_error(a_delta); // a_delta converted to b
+    assert(within(ta3, ta2, a_tol) && within(tb3, tb2, b_tol) &&
+           within(uint64_t(db_plus), b_delta, b_tol) &&
+           within(uint64_t(-db_minus), b_delta, b_tol) &&
+           within(uint64_t(da_plus), a_delta, a_tol) &&
+           within(uint64_t(-da_minus), a_delta, a_tol));
 #endif
 
     return true;

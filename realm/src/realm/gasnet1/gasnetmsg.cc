@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Stanford University, NVIDIA Corporation
+ * Copyright 2026 Stanford University, NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -422,7 +422,7 @@ void SrcDataPool::add_pending(OutgoingMessage *msg, Lock &held_lock)
   // sanity check - if the requested size is larger than will ever fit,
   //  we're just dead
   if(msg->payload_size > total_size) {
-    log_sdp.error("allocation of %zd can never be satisfied! (max = %zd)",
+    log_sdp.fatal("allocation of %zd can never be satisfied! (max = %zd)",
                   msg->payload_size, total_size);
     assert(0);
   }

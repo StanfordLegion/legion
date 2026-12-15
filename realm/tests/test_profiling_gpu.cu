@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Stanford University, NVIDIA Corporation
+ * Copyright 2026 Stanford University, NVIDIA Corporation
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -40,27 +40,57 @@ void launch_spin_kernel(uint64_t t_ns, CUstream stream)
 
 #ifdef REALM_USE_HIP
 #include <hip/hip_runtime.h>
+#include <cassert>
+#include <cstdint>
 
-__global__ void spin_kernel(uint64_t t_ns)
+#ifdef __HIP_PLATFORM_AMD__
+// clock64() counts shader-core cycles at a variable frequency, so spin on the
+//  constant-rate wall clock instead (its rate is in kHz)
+__global__ void spin_kernel(uint64_t t_ns, uint64_t wall_clock_khz)
 {
-  uint64_t start = clock64();
+  uint64_t target_ticks = (t_ns * wall_clock_khz) / 1000000;
+  uint64_t start = wall_clock64();
   uint64_t current = start;
-
-  const uint64_t clock_frequency = 1000000; // MHz -> ns
-  uint64_t target_cycles = (t_ns * clock_frequency) / 1000000000;
-
-  while ((current - start) < target_cycles) {
-    current = clock64();
+  while((current - start) < target_ticks) {
+    current = wall_clock64();
   }
 }
 
 void launch_spin_kernel(uint64_t t_ns, hipStream_t stream)
 {
-  void *args[] = {&t_ns};
-  hipError_t err = hipLaunchKernel(reinterpret_cast<void*>(spin_kernel), dim3(1), 
-                                   dim3(1), args, 0, stream);
-  if (err != hipSuccess) {
+  int device = 0;
+  int rate_khz = 0;
+  hipError_t err = hipGetDevice(&device);
+  assert(err == hipSuccess);
+  err = hipDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate, device);
+  assert((err == hipSuccess) && (rate_khz > 0));
+  uint64_t wall_clock_khz = rate_khz;
+  void *args[] = {&t_ns, &wall_clock_khz};
+  err = hipLaunchKernel(reinterpret_cast<void *>(spin_kernel), dim3(1), dim3(1), args, 0,
+                        stream);
+  if(err != hipSuccess) {
     printf("Error launching spin kernel: %s\n", hipGetErrorString(err));
   }
 }
+#else
+// HIP on the NVIDIA platform: use the nanosecond global timer as CUDA does
+__global__ void spin_kernel(uint64_t t_ns)
+{
+  uint64_t start = 0, current = 0;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+  do {
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(current));
+  } while((current - start) < t_ns);
+}
+
+void launch_spin_kernel(uint64_t t_ns, hipStream_t stream)
+{
+  void *args[] = {&t_ns};
+  hipError_t err = hipLaunchKernel(reinterpret_cast<void *>(spin_kernel), dim3(1),
+                                   dim3(1), args, 0, stream);
+  if(err != hipSuccess) {
+    printf("Error launching spin kernel: %s\n", hipGetErrorString(err));
+  }
+}
+#endif
 #endif

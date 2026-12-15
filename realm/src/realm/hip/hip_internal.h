@@ -332,13 +332,27 @@ namespace Realm {
       get_null_task_stream(void) const; // needed by librealm_kokkos.so
       GPUStream *get_next_task_stream(bool create = false);
       GPUStream *get_next_d2d_stream();
+      // Round-robins over the cfg_p2p_streams streams dedicated to `target_index`.
+      GPUStream *get_next_p2p_stream(int target_index);
+      // Round-robin over this GPU's host<->device stream pools (-ll:hd_streams).
+      GPUStream *get_next_h2d_stream();
+      GPUStream *get_next_d2h_stream();
+      // Threads per block of the batch affine copy kernel, which requires exactly this.
+      static const unsigned COPY_KERNEL_THREADS = 256;
+      // max_blocks > 0 caps the grid at that many blocks, below the occupancy limit.
+      // host_copy selects the kernels for copies that read or write host memory over a
+      // host link (memcpy_affine_host_batch*; see hip_memcpy.hip).
       void launch_batch_affine_kernel(void *copy_info, size_t dim, size_t elemSize,
-                                      size_t volume, GPUStream *stream, size_t arg_size);
+                                      size_t volume, GPUStream *stream, size_t arg_size,
+                                      unsigned max_blocks = 0, bool host_copy = false);
       void launch_batch_affine_fill_kernel(void *fill_info, size_t dim, size_t elem_size,
                                            size_t volume, size_t arg_size,
                                            GPUStream *stream);
       void launch_transpose_kernel(MemcpyTransposeInfo<size_t> &copy_info,
                                    size_t elemSize, GPUStream *stream);
+      // Whether launch_transpose_kernel can copy rows of row_bytes bytes in elements of
+      // elem_size bytes: a tile of the kernel must be at least one row wide.
+      bool transpose_kernel_fits(size_t row_bytes, size_t elem_size) const;
 
       void launch_indirect_copy_kernel(void *copy_info, size_t dim, size_t addr_size,
                                        size_t field_size, size_t volume, size_t arg_size,
@@ -377,6 +391,17 @@ namespace Realm {
       static const size_t HIP_MEMCPY_KERNEL_MAX2_LOG2_BYTES = 5;
 
       GPUFuncInfo batch_affine_kernels[REALM_MAX_DIM][HIP_MEMCPY_KERNEL_MAX2_LOG2_BYTES];
+      GPUFuncInfo batch_affine_host_kernels[REALM_MAX_DIM]
+                                           [HIP_MEMCPY_KERNEL_MAX2_LOG2_BYTES];
+      // Whether this GPU reaches host memory over a link (false for an integrated GPU,
+      // whose host memory is its own), and the grid limit for copy kernels that do
+      // (cfg_host_copy_blocks; 0 = occupancy limit).  Without a link, copies to and from
+      // host memory use the same kernels and grids as copies within GPU memory.
+      bool host_link = true;
+      unsigned host_copy_max_blocks = 0;
+      // Whether the affine copy kernels copy whole 64-lane tiles (gfx9; see
+      // hip_memcpy.hip) rather than one element per thread.
+      bool tile_copy_kernels = false;
       GPUFuncInfo batch_affine_fill_kernels[REALM_MAX_DIM]
                                            [HIP_MEMCPY_KERNEL_MAX2_LOG2_BYTES];
       GPUFuncInfo fill_affine_large_kernels[REALM_MAX_DIM]
@@ -399,14 +424,29 @@ namespace Realm {
       std::set<Memory> peer_fbs;
 
       // streams for different copy types and a pile for actual tasks
-      GPUStream *host_to_device_stream = nullptr;
-      GPUStream *device_to_host_stream = nullptr;
+      // One pool per direction, so that a small host<->device copy does not have to
+      // queue behind a bulk transfer in the same direction.  hd_streams_per_dir is
+      // clamped to >=1 so the round-robin modulo cannot divide by zero.
+      std::vector<GPUStream *> host_to_device_streams;
+      std::vector<GPUStream *> device_to_host_streams;
+      unsigned hd_streams_per_dir = 1; // == max(1, cfg_hd_streams), fixed at ctor
+      atomic<unsigned> next_h2d_stream = atomic<unsigned>(0);
+      atomic<unsigned> next_d2h_stream = atomic<unsigned>(0);
       GPUStream *device_to_device_stream = nullptr;
       std::vector<GPUStream *> device_to_device_streams;
-      std::vector<GPUStream *> peer_to_peer_streams; // indexed by target
+      // flat: [target_index * p2p_streams_per_peer + k].  Entries for devices we have
+      // no peer access to (including this GPU itself) stay null.
+      std::vector<GPUStream *> peer_to_peer_streams;
+      unsigned p2p_streams_per_peer = 1; // == max(1, cfg_p2p_streams), fixed at ctor
       std::vector<GPUStream *> task_streams;
       atomic<unsigned> next_task_stream = atomic<unsigned>(0);
       atomic<unsigned> next_d2d_stream = atomic<unsigned>(0);
+      // One rotation counter PER TARGET.  A single shared counter (as the d2d path
+      // uses, where there is only ever one target) would correlate with the target:
+      // with 2 streams and 2 active peers the counter alternates, so one peer would
+      // always land on stream 0 and the other always on stream 1 -- each peer would
+      // use exactly one stream and the extra streams would do nothing.
+      std::vector<atomic<unsigned>> next_p2p_stream;
 
       GPUEventPool event_pool;
 
@@ -414,14 +454,30 @@ namespace Realm {
       //  in practice)
       int least_stream_priority, greatest_stream_priority;
 
+      // All imported memories from one remote GPU share a pool. The pool is
+      // constructed during IPC setup and remains stable until GPU shutdown.
+      struct IpcStreamPool {
+        std::vector<GPUStream *> streams;
+        atomic<unsigned> next_stream = atomic<unsigned>(0);
+
+        GPUStream *get_next_stream()
+        {
+          assert(!streams.empty());
+          return streams[next_stream.fetch_add(1) % streams.size()];
+        }
+      };
+
       struct HipIpcMapping {
         NodeID owner;
+        IpcStreamPool *stream_pool = nullptr;
         Memory mem;
         uintptr_t local_base;
         uintptr_t address_offset; // add to convert from original to local base
       };
       std::vector<HipIpcMapping> hipipc_mappings;
-      std::map<NodeID, GPUStream *> hipipc_streams;
+      // HIP currently exports one framebuffer per GPU, so Memory identifies
+      // the remote peer independently of its owning rank.
+      std::map<Memory, IpcStreamPool> hipipc_streams;
 
       const HipIpcMapping *find_ipc_mapping(Memory mem) const;
     };
@@ -950,7 +1006,7 @@ namespace Realm {
       GPUreduceRemoteChannel(uintptr_t _remote_ptr);
     };
 
-    // active messages for establishing cuda ipc mappings
+    // active messages for establishing HIP IPC mappings
 
     struct HipIpcRequest {
 #ifdef REALM_ON_LINUX
@@ -965,12 +1021,6 @@ namespace Realm {
       unsigned count;
 
       static void handle_message(NodeID sender, const HipIpcResponse &args,
-                                 const void *data, size_t datalen);
-    };
-
-    struct HipIpcRelease {
-
-      static void handle_message(NodeID sender, const HipIpcRelease &args,
                                  const void *data, size_t datalen);
     };
 
