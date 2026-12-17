@@ -7,8 +7,8 @@ Version 26.12.0 (December 21, 2026)
      next release. Please migrate to using concurrent index space task 
      launches if you still need to guarantee concurrent execution.
    - Continued improvements to the internal distributed collectable
-     protocol guided by TLA+.
-   - A large number of bug fixes found by AI have been fixed.
+     protocol guided by TLA+
+   - A large number of bug fixes found by AI have been fixed
  * Realm
    - Update to Realm v26.12.0 (80b94639ee99c873cead8edf324a022993ff18ce)
    - Fix support for HIP GPU direct RDMA in ROCm 6+
