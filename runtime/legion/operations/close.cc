@@ -254,9 +254,14 @@ namespace Legion {
       }
       else
       {
-        if (trace == nullptr)
+        if (trace != nullptr)
+        {
+          // Save the physical trace in case we need it for ReplMergeCloseOp
+          physical_trace = trace->get_physical_trace();
+          trace = nullptr;
+        }
+        else
           parent_req_index = creator->find_parent_index(close_idx);
-        trace = nullptr;
       }
     }
 
@@ -266,6 +271,7 @@ namespace Legion {
     {
       CloseOp::activate();
       parent_req_index = TRACED_PARENT_INDEX;
+      physical_trace = nullptr;
     }
 
     //--------------------------------------------------------------------------
@@ -651,15 +657,13 @@ namespace Legion {
       // A small performance optimization here: if we have a physical trace
       // and we're replaying it then we don't need to actually do the
       // synchronization across the shards since we know all the shards
-      // can replay independently
-      if ((trace != nullptr) && trace->has_physical_trace())
-      {
-        PhysicalTrace* physical = trace->get_physical_trace();
-        if (physical->is_replaying())
-          complete_mapping();
-        else
-          complete_mapping(mapped_barrier);
-      }
+      // can replay independently. Note that we have to check the physical
+      // trace here: 'trace' is cleared in MergeCloseOp::initialize for any
+      // close that is not being recorded, which is exactly the case when the
+      // physical trace is being replayed, so testing 'trace' would never
+      // take this path.
+      if ((physical_trace != nullptr) && physical_trace->is_replaying())
+        complete_mapping();
       else
         complete_mapping(mapped_barrier);
       complete_execution();
