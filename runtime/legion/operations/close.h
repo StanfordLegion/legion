@@ -124,6 +124,11 @@ namespace Legion {
     protected:
       FieldMask close_mask;
       unsigned parent_req_index;
+      // The creator's physical trace. initialize() clears 'trace' for closes
+      // that are not being recorded, which includes every close issued while
+      // the creator's trace is being replayed, so keep it separately for
+      // ReplMergeCloseOp::trigger_ready to check whether we are replaying.
+      PhysicalTrace* physical_trace;
     };
 
     /**
