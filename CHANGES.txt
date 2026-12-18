@@ -1,6 +1,23 @@
 This file lists the major changes as they appear in the stable branch.  No
 attempt is made to keep this list accurate for the master branch.
 
+Version 26.12.0 (December 21, 2026)
+ * Legion
+   - Must epoch launches are now deprecated and will be removed in the 
+     next release. Please migrate to using concurrent index space task 
+     launches if you still need to guarantee concurrent execution.
+   - Continued improvements to the internal distributed collectable
+     protocol guided by TLA+
+   - A large number of bug fixes found by AI have been fixed
+ * Realm
+   - Update to Realm v26.12.0 (80b94639ee99c873cead8edf324a022993ff18ce)
+   - Fix support for HIP GPU direct RDMA in ROCm 6+
+   - Improve performance of machine query interface
+   - Tuning and fixes for the DMA system
+   - Module configuration is now exposed via API
+   - Substantial improvements to Realm GDB infrastructure
+   - Many bug fixes, including for locking and shutdown
+
 Version 26.09.1 (October 4, 2026)
  * Legion
     - Fixes a regression from the previous release
